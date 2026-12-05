@@ -222,10 +222,11 @@
 - [ ] Special token handling (BOS, EOS, PAD) — ids loaded in VocabData (eos=248046, pad=248044); injection lands with the sampler/decode loop
 - [ ] Streaming-safe incremental encoding — not needed for chat serving (decode is per-token); revisit if prompt streaming is added
 
-### 5.4 Qwen4 Parsers
-- [ ] Thinking block parser (`` extraction)
-- [ ] Tool calling parser (grammar-constrained JSON)
-- [ ] Streaming parser (incremental, no full-buffer dependency)
+### 5.4 Qwen4 Parsers ✅ (chat template + streaming parser, golden-verified)
+- [x] Chat template renderer (`src/server/chat_template.{hpp,cpp}`) — native C++ transcription of the GGUF-embedded Jinja template; **byte-exact vs jinja2** on 10 cases (reasoning/thinking, tool calls + reordering, preserve_thinking, developer→system, unicode). Goldens frozen in `tests/golden/` (template + 10 cases), oracle in `tools/chat_golden.py`.
+- [x] Thinking block parser — `StreamParser` splits `` regions incrementally.
+- [x] Streaming parser (`src/server/stream_parser.{hpp,cpp}`) — incremental, chunk-boundary-safe (holds partial tags, never consumes a prefix before its terminator); tool calls parsed from the template's `<function=…><parameter=…>` format.
+- [ ] Tool calling parser (grammar-constrained JSON) — grammar-constrained *decoding* deferred to M6/M7 (sampler work); the streaming parse side is done.
 
 ### 5.5 CLI Launcher
 - [ ] Model path configuration
@@ -306,8 +307,8 @@
 
 ## Progress Tracker
 
-**Current Milestone**: M4 (Runtime)  
-**Status**: M1-M3 complete ✅, M4.1 CPU mock verified 🟡  
+**Current Milestone**: M5 (Serving)  
+**Status**: M1-M4 CPU-verified ✅, M5 in progress (5.1-5.2 server pending) 🟡  
 **Last Updated**: 2026-12-05
 
 | Milestone | Status | Tests Passing | Notes |
@@ -316,7 +317,7 @@
 | M2: Memory Tier | 🟡 Core Complete | 4/4 suites | Allocators + expert cache + engram streamer verified (incl. real-table e2e); DMA/CPU-pool deferred to M3 |
 | M3: Core Kernels | 🟡 CPU refs complete | 10/10 suites | Dequant bit-exact vs llama.cpp (9/9); MoE router + norms + DeltaNet + IMROPE RoPE + FSA/lightning-indexer verified (transcribed from llama.cpp ops.cpp/qwen4exp.cpp); HIP GPU ports pending (M6 gate) |
 | M4: Runtime | 🟡 4.1 CPU verified | 14/14 suites | model_plan + hc_cpu + graph executor + REAL-weight 41-block forward verified; FSA-in-executor + 4.2-4.5 at M6 gate |
-| M5: Serving | 🟡 In Progress | 1/5 | 5.3 tokenizer done (golden-verified vs llama-server) |
+| M5: Serving | 🟡 In Progress | 3/5 | 5.3 tokenizer + 5.4 chat template & streaming parser done (both golden-verified byte-exact) |
 | M6: Integration | ⚪ Not Started | 0/4 | Requires GPU unlock |
 
 ---

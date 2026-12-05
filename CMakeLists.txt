@@ -60,7 +60,13 @@ foreach(test_source ${TEST_SOURCES})
     add_executable(${test_name} ${test_source})
     target_link_libraries(${test_name} PRIVATE neuralix_core)
     target_include_directories(${test_name} PRIVATE ${CMAKE_SOURCE_DIR}/src)
-    add_test(NAME ${test_name} COMMAND ${test_name})
+    if(${test_name} STREQUAL "test_chat_template")
+        # Golden files live in the source tree; pass the absolute path
+        # (ctest runs from the build dir).
+        add_test(NAME ${test_name} COMMAND ${test_name} ${CMAKE_SOURCE_DIR}/tests/golden)
+    else()
+        add_test(NAME ${test_name} COMMAND ${test_name})
+    endif()
     # Real-weight tests dequantize GBs on CPU — they need a longer timeout
     # than the ctest default.
     if(${test_name} MATCHES "real_forward|gguf_integration")

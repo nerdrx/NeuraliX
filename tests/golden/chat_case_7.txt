@@ -1,0 +1,17 @@
+<|im_start|>system
+Reasoning effort is set to high.<|im_end|>
+<|im_start|>user
+weather?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=get_weather>
+<parameter=city>
+Berlin
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+sunny, 22C
+<|im_end|>
+<|im_start|>assistant
+<think>
