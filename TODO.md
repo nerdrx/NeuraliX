@@ -310,7 +310,7 @@
 |-----------|--------|---------------|-------|
 | M1: Foundation | ✅ Complete | 3/3 suites (17 tests) | GGUF parser + validator verified on real 33 GB model, 912/912 tensors |
 | M2: Memory Tier | 🟡 Core Complete | 4/4 suites | Allocators + expert cache + engram streamer verified (incl. real-table e2e); DMA/CPU-pool deferred to M3 |
-| M3: Core Kernels | 🟡 Dequant+MoE+Norm+DeltaNet | 8/8 suites | Dequant bit-exact vs llama.cpp (9/9); MoE router + norms + DeltaNet recurrence verified (transcribed from llama.cpp ops.cpp); HIP kernels + sparse attention + RoPE pending |
+| M3: Core Kernels | 🟡 CPU refs complete | 10/10 suites | Dequant bit-exact vs llama.cpp (9/9); MoE router + norms + DeltaNet + IMROPE RoPE + FSA/lightning-indexer verified (transcribed from llama.cpp ops.cpp/qwen4exp.cpp); HIP GPU ports pending (M6 gate) |
 | M4: Runtime | ⚪ Not Started | 0/5 | 41 blocks; recurrent pattern RRRF×9+RR |
 | M5: Serving | ⚪ Not Started | 0/5 | Vocab 248,320 |
 | M6: Integration | ⚪ Not Started | 0/4 | Requires GPU unlock |
