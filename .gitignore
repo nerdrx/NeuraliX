@@ -1,0 +1,15 @@
+# Build artifacts
+build/
+*.o
+*.a
+*.so
+
+# Scratch / editor
+*.swp
+*~
+.vscode/
+.idea/
+.cache/
+
+# OS
+.DS_Store

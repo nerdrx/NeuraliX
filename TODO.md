@@ -1,0 +1,323 @@
+# NeuraliX TODO & Milestones
+
+**Target**: Qwen4-35B-A3B inference engine on RX 7900 XTX (gfx1100)  
+**Constraint**: No live GPU execution during development (GPU occupied)  
+**Verification**: Compilation + CPU unit tests + static inspection only
+
+---
+
+## Milestone 1: Foundation ✅ COMPLETE (2026-12-05)
+
+**Goal**: Build system, GGUF loader, and Qwen4 tensor validation  
+**Deliverable**: Clean compile + passing unit tests  
+**Status**: DONE — zero-warning build, 3/3 ctest suites, real 33 GB model validates 912/912 tensors exactly (0 errors, 0 warnings)
+
+### 1.1 Build System
+- [x] Create top-level `CMakeLists.txt` (C++20, `-Werror -Wall -Wextra`, lib + tools + tests)
+- [ ] ~~Configure HIP compilation flags~~ → **deferred to M3** (no HIP sources yet; CMake sets `CMAKE_HIP_COMPILER=/opt/rocm/bin/hipcc` groundwork; `enable_language(HIP)` re-added when first kernel lands)
+- [x] Set up `ctest` integration for host-side tests (3 suites registered)
+- [ ] ~~Add `rocwmma` include paths~~ → deferred to M3 (headers confirmed at `/opt/rocm/include/rocwmma/`)
+- [ ] ~~Separate HIP/C++ source handling~~ → deferred to M3 (glob covers `src/*.cpp`; `.hip.cpp` wiring lands with first kernel)
+
+### 1.2 GGUF v3 Parser
+- [x] GGUF v3 header parsing (magic, version, counts, alignment)
+- [x] Tensor metadata (name, dims **u64**, type, offset) — fixed against real file (spec says u64, not u32!)
+- [x] Quantized types: `Q4_K`, `Q6_K`, `IQ4_XS`, `Q8_0` + `IQ4_NL`, `Q5_K`, `BF16`, `F16`, `F32` (all layouts verified; **type numbering updated to current ggml enum: BF16=30, IQ1_M=29**)
+- [x] Memory-map GGUF files (single file; **split-file deferred** — target model is single 33 GB file)
+- [x] Zero-copy tensor data pointers (`GGUFFile::get_tensor_data` → `std::span<uint8_t>` over mmap)
+- [x] Alignment handling (`general.alignment` metadata honored; header parse = **15 ms** on real file)
+- [x] Metadata KV store (65 KVs incl. arrays with u64 counts, bool arrays)
+
+### 1.3 Qwen4 Tensor Layout Validator
+- [x] Expected tensor schema: **49 family patterns**, derived by exact-set diff vs real file (912/912, zero missing, zero extra)
+- [x] Layer counts: 41 blocks (metadata `block_count` cross-check) + per-block style detection (SSM vs indexer markers)
+- [x] Attention head dimensions (verified from file, spec guesses corrected):
+  - DeltaNet: `ssm_a[32]` → 32 heads, `ssm_out[4096,2048]` = 32×128 ✓
+  - Sparse: `attn_q[2048,8192]`, `attn_k/v[2048,512]` = 2 KV × 256, `attn_output[4096,2048]` = 16 Q × 256 ✓
+  - MQA Indexer: `indexer.q_proj[2048,512]` = 4×128, `indexer.k_proj[2048,128]` = 1×128 (BF16) ✓
+- [x] MoE structure: 256 routed experts (**stacked 3-D tensors** `[2048,512,256]`, not per-expert!), 1 shared expert (`*_shexp`), intermediate dim 512 ✓
+- [x] Hyper-connections (gated residual): `hc_*` family, width 8192 = 4×2048, bottleneck rank 256 ✓
+- [x] Engram table: `per_layer_token_embd [128, 160003584]` = 20.48B params — **IQ4_NL, not Q8_0** (spec corrected) ✓
+- [x] MTP head: `nextn.*` family in blk.40, vocab 248,320 shared with `output.weight` (Q6_K) ✓
+- [x] Bonus: byte-size consistency check (computed vs stored size for every tensor)
+
+### 1.4 Unit Tests (Host-Side)
+- [x] `test_gguf_parser.cpp`: synthetic header, type conversion, error paths (6 tests)
+- [x] `test_gguf_integration.cpp`: full synthetic file build+parse, truncation/corruption rejection, quant size math (4 tests)
+- [x] `test_tensor_validator.cpp`: schema tests, empty-file rejection, unexpected-tensor detection, **env-gated real-model e2e** (`NEURALIX_TEST_GGUF=...`)
+- [x] `test_common.hpp`: NDEBUG-proof `CHECK` macro (Release builds don't silently skip assertions)
+- [x] Integrate with `ctest` (3/3 suites)
+- [x] Bonus tool: `neuralix_inspect` — dumps any GGUF + validates Qwen4 layout
+
+**Acceptance Criteria** — ALL MET:
+- [x] `cmake --build .` succeeds with zero warnings (`-Werror -Wall -Wextra`)
+- [x] All unit tests pass via `ctest` (3/3; validator e2e also verified manually against real model)
+- [x] No GPU memory allocated (pure CPU-side parsing, mmap zero-copy)
+
+---
+
+## Milestone 2: Memory Tier — CORE COMPLETE (2026-12-05)
+
+**Goal**: VRAM allocation, expert caching, async DMA  
+**Deliverable**: Memory manager with CPU mock tests  
+**Status**: Core done — allocators + expert cache + engram streamer implemented and verified (4/4 ctest suites, zero warnings, zero GPU allocation). 2.3/2.4 deferred to M3 (need hipStream + dequant kernels to be meaningful).
+
+### 2.1 VRAM Slab Allocator ✅ (CPU mock; GPU backings swap in at M3/M6)
+- [x] Partition config: fixed residency (bump) + dynamic pool (slab) — byte-span agnostic, base pointer may be host or device memory
+- [x] `BumpAllocator`: O(1) bump allocation with alignment, capacity exhaustion → kInvalid, reset, stats (peak/failed counts)
+- [x] `SlabAllocator`: fixed-slot pool, O(1) alloc/free via free-list + occupancy bitmap, double-free/invalid-free guards, slot recycling
+- [x] `AllocatorStats` tracking on both
+
+### 2.2 LRU/LFU Expert Cache ✅
+- [x] Frequency-weighted eviction: score = accesses×weight − age×penalty (saturating), ties → oldest first; hot experts survive pressure (verified)
+- [x] Refcounted acquire/release, capacity enforcement with victim eviction, flush
+- [x] Hit/miss/eviction telemetry + hit_rate
+- [x] Mutex-guarded for M2 correctness — lock-free sharded rewrite documented as M6 optimization (router serializes expert traffic anyway)
+- [x] Keyed by (layer, expert) — supports 256 experts × 41 layers
+
+### 2.3 Async PCIe DMA ⏸ deferred to M3
+- [ ] Dedicated DMA stream (`hipStream_t`) — needs HIP runtime, lands with first kernel
+- [ ] Overlap `hipMemcpyAsync` with shared-expert compute
+- [ ] Batch multiple expert transfers + PCIe bandwidth monitoring
+- NOTE: stacked-expert layout makes batching natural — one expert = contiguous innermost plane of `[2048,512,256]` tensor
+
+### 2.4 CPU Fallback Threadpool ⏸ deferred to M3
+- [ ] AVX-512/AVX2 worker pool — pointless without the dequant GEMM to run on it (M3)
+- [ ] Cold expert execution in system RAM, async accumulation, workload balancing
+
+### 2.5 Engram Streamer ✅
+- [x] Hot-page staging tier over the mmap'd table: `EngramStreamer` copies pages into bounded staging buffers, LRU eviction, out-of-range guards
+- [x] Row geometry from verified IQ4_NL layout: 128 weights × 18/32 = **72 B/row**, table = 160,003,584 rows = 11,520,258,048 B (matches parser's offset-continuous size exactly)
+- [x] `prefetch_page()` for next-layer prefetch during current-layer compute
+- [x] Hit/miss/eviction/direct-read telemetry
+- [x] Real-model e2e (env-gated): streams 5 rows across 4 distinct pages of the actual 11.26 GiB table through 2-slot staging with evictions — byte-identical vs mmap source
+
+**Acceptance Criteria** — MET:
+- [x] Memory allocator passes CPU mock tests (`test_memory_tier`: 6/6)
+- [x] LRU cache eviction logic verified (frequency weighting + recency tiebreak + refcount semantics)
+- [x] Zero GPU allocation in tests (pure host memory)
+
+---
+
+## Milestone 3: Core Kernels
+
+**Goal**: Quantized GEMM, MoE dispatch, attention kernels  
+**Deliverable**: Compile-clean kernels + CPU reference implementations  
+**ETA**: 3-4 sessions
+
+### 3.1 Quantized Dequantization ✅ (CPU reference; HIP ports land at GPU unlock)
+- [x] `Q4_K` dequant (transcribed from local llama.cpp tree, superblock scale/min unpacking)
+- [x] `Q5_K` dequant (incl. 5th-bit high-plane qh handling)
+- [x] `Q6_K` dequant (incl. correct field order: ql@0, qh@128, scales@192, d@208)
+- [x] `IQ4_NL` + `IQ4_XS` dequant (codebook + 6-bit signed sub-scales)
+- [x] `Q8_0` dequant + BF16/F16/F32 conversion (portable fp16 converter incl. subnormals/inf/nan)
+- [x] CPU reference implementations for accuracy testing (`src/kernels/quant/dequant_cpu.*`)
+- [x] **Golden verification**: built llama.cpp's own libggml.a from `~/.unsloth/llama.cpp` and compared bit-exact — ALL 9 types BIT-EXACT on real model tensors (`tools/neuralix_golden_dequant`, 8K–64K weights per type)
+- [ ] HIP dequant kernels (gfx1100, Wave32) — compile-ready transcription base exists; execution waits for M6 GPU unlock
+
+### 3.2 Fused Dequant + GEMM
+- [ ] Wave32-optimized GEMV kernel (batch=1)
+- [ ] Wave32-optimized GEMM kernel (batch>1)
+- [ ] Fuse dequantization into GEMM (no intermediate FP16 writes)
+- [ ] `rocwmma` integration for matrix operations
+- [ ] Register pressure analysis (zero VGPR spilling)
+
+### 3.3 MoE Router & Dispatch
+- [ ] Router softmax kernel
+- [ ] Top-8 selection (fused with softmax)
+- [ ] Token permutation kernel
+- [ ] Weighted expert reduction kernel
+- [ ] HIP Graph capture for decode step
+
+### 3.4 Attention Kernels
+- [ ] Gated DeltaNet state update kernel
+- [ ] Flash-Sparse-Attention kernel (block-sparse)
+- [ ] Quantized KV cache (FP8/Q8_0)
+- [ ] RoPE kernel (dim 64, fused into attention)
+
+### 3.5 Normalization & Activation
+- [ ] RMSNorm kernel
+- [ ] LayerNorm kernel
+- [ ] SiLU/GELU activation (fused into FFN)
+
+**Acceptance Criteria**:
+- [x] All kernels compile with `-Werror` (CPU references; HIP deferred)
+- [x] CPU reference tests pass (quantized math vs FP32) — **plus bit-exact golden comparison vs llama.cpp ggml on real model bytes, 9/9 types**
+- [ ] Static register inspection shows zero VGPR spilling — blocked on HIP kernels (M6)
+
+---
+
+## Milestone 4: Runtime
+
+**Goal**: Graph execution, chunked prefill, speculative decoding  
+**Deliverable**: End-to-end forward pass (CPU-simulated)  
+**ETA**: 2-3 sessions
+
+### 4.1 Graph Executor
+- [ ] Define Qwen4 computation graph (40 layers)
+- [ ] Topological sort for execution order
+- [ ] Dependency tracking (attention → MoE → residual)
+- [ ] CPU-simulated execution for testing
+
+### 4.2 HIP Graph Capture
+- [ ] Capture decode step as HIP Graph
+- [ ] Reduce kernel launch overhead
+- [ ] Support dynamic expert loading within graph
+
+### 4.3 Chunked Prefill Scheduler
+- [ ] Configurable chunk size (2048-8192 tokens)
+- [ ] Batch multiple chunks for prefill
+- [ ] Interleave prefill with decode (for long contexts)
+
+### 4.4 Radix Prefix Cache
+- [ ] Radix tree for prefix storage
+- [ ] Snapshot sparse KV blocks
+- [ ] Snapshot DeltaNet recurrent states
+- [ ] Cache hit detection for multi-turn conversations
+
+### 4.5 MTP Speculative Verifier
+- [ ] MTP head integration (draft K tokens)
+- [ ] Batched verification pass
+- [ ] DeltaNet state rollback on rejection
+- [ ] KV pointer rollback
+- [ ] Acceptance rate telemetry
+
+**Acceptance Criteria**:
+- Forward pass completes on CPU mock tensors
+- Prefix cache hit/miss logic verified
+- Speculative decoding rollback tested
+
+---
+
+## Milestone 5: Serving
+
+**Goal**: HTTP server, tokenizer, Qwen4 parsers  
+**Deliverable**: Production-ready API server  
+**ETA**: 2 sessions
+
+### 5.1 HTTP/SSE Server
+- [ ] `epoll`-based event loop
+- [ ] HTTP/1.1 parsing (request line, headers, body)
+- [ ] SSE streaming for token-by-token output
+- [ ] Connection pooling (keep-alive)
+- [ ] Optional `io_uring` backend (Linux 5.10+)
+
+### 5.2 API Endpoints
+- [ ] `POST /v1/chat/completions` (OpenAI-compatible)
+- [ ] `POST /v1/completions` (text completion)
+- [ ] `POST /v1/messages` (Anthropic-compatible)
+- [ ] `GET /v1/models` (model metadata)
+- [ ] `GET /metrics` (telemetry: cache hit rate, tok/s, PCIe bandwidth)
+
+### 5.3 BPE Tokenizer
+- [ ] Load Qwen4 vocab (248,320 tokens)
+- [ ] BPE encoding/decoding
+- [ ] Special token handling (BOS, EOS, PAD)
+- [ ] Streaming-safe incremental encoding
+
+### 5.4 Qwen4 Parsers
+- [ ] Thinking block parser (`` extraction)
+- [ ] Tool calling parser (grammar-constrained JSON)
+- [ ] Streaming parser (incremental, no full-buffer dependency)
+
+### 5.5 CLI Launcher
+- [ ] Model path configuration
+- [ ] VRAM budget tuning
+- [ ] Chunk size configuration
+- [ ] Telemetry display (status bar)
+
+**Acceptance Criteria**:
+- HTTP server handles concurrent requests
+- SSE streaming works end-to-end
+- Tokenizer round-trip accuracy verified
+
+---
+
+## Milestone 6: Integration & Tuning
+
+**Goal**: End-to-end inference, performance optimization  
+**Deliverable**: Working Qwen4-35B-A3B inference  
+**ETA**: 2-3 sessions (requires GPU unlock)
+
+### 6.1 End-to-End Integration
+- [ ] Wire all components together
+- [ ] Load real Qwen4-35B-A3B GGUF weights
+- [ ] Verify output quality (perplexity, coherence)
+- [ ] Test long-context scenarios (32K+ tokens)
+
+### 6.2 Performance Tuning
+- [ ] Profile kernel execution (rocprof)
+- [ ] Optimize occupancy (target >75%)
+- [ ] Tune chunk sizes for prefill/decode balance
+- [ ] Optimize expert cache eviction policy
+- [ ] Reduce PCIe transfers (better locality)
+
+### 6.3 Speculative Decoding Tuning
+- [ ] Tune draft length K (4-8 range)
+- [ ] Measure acceptance rate
+- [ ] Optimize rollback overhead
+- [ ] Profile MTP head latency
+
+### 6.4 Production Hardening
+- [ ] Error handling (OOM, invalid inputs)
+- [ ] Graceful degradation (CPU fallback)
+- [ ] Logging and diagnostics
+- [ ] Documentation and examples
+
+**Acceptance Criteria**:
+- Generates coherent text for Qwen4 prompts
+- Decode throughput >80 tok/s
+- Prefill throughput >500 tok/s
+- Cache hit rate >85%
+
+---
+
+## Backlog (Post-M6)
+
+- [ ] Multi-GPU support (tensor parallelism)
+- [ ] LoRA fine-tuning integration
+- [ ] Quantization-aware training support
+- [ ] Batch inference (multiple sequences)
+- [ ] Streaming ASR/TTS integration
+- [ ] Function calling enhancements
+- [ ] Vision-language model support
+
+---
+
+## Verification Strategy (All Milestones)
+
+**No GPU execution allowed** until M6. All testing via:
+
+1. **Compilation**: `hipcc --offload-arch=gfx1100 -O3 -std=c++20 -Werror`
+2. **CPU unit tests**: Synthetic tensors, mock data, reference implementations
+3. **Static analysis**: `llvm-objdump`, register pressure, occupancy estimates
+4. **Mock execution**: CPU-simulated forward passes
+
+**GPU unlock criteria**: Agent's own LLM backend migrated to different hardware or quantized to fit alongside NeuraliX.
+
+---
+
+## Progress Tracker
+
+**Current Milestone**: M2 (Memory Tier)  
+**Status**: M1 complete ✅  
+**Last Updated**: 2026-12-05
+
+| Milestone | Status | Tests Passing | Notes |
+|-----------|--------|---------------|-------|
+| M1: Foundation | ✅ Complete | 3/3 suites (17 tests) | GGUF parser + validator verified on real 33 GB model, 912/912 tensors |
+| M2: Memory Tier | 🟡 Core Complete | 4/4 suites | Allocators + expert cache + engram streamer verified (incl. real-table e2e); DMA/CPU-pool deferred to M3 |
+| M3: Core Kernels | 🟡 Dequant Done | 5/5 suites | CPU dequant BIT-EXACT vs llama.cpp ggml on real model (9/9 types); HIP kernels + MoE dispatch + attention pending |
+| M4: Runtime | ⚪ Not Started | 0/5 | 41 blocks; recurrent pattern RRRF×9+RR |
+| M5: Serving | ⚪ Not Started | 0/5 | Vocab 248,320 |
+| M6: Integration | ⚪ Not Started | 0/4 | Requires GPU unlock |
+
+---
+
+## Notes
+
+- **Zero-copy priority**: Every component should avoid unnecessary data movement
+- **Wave32 optimization**: RDNA 3 uses 32-thread waves, not 64 like CDNA
+- **Fused kernels**: Minimize global memory round-trips
+- **Speculative by default**: MTP head always active
+- **Production-grade**: OpenAI/Anthropic-compatible APIs from day one
