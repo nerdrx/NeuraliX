@@ -138,10 +138,10 @@
 - [ ] Fused-into-FFN variants land with the HIP FFN kernel
 
 ### 3.4 Attention Kernels
-- [ ] Gated DeltaNet state update kernel
+- [x] Gated DeltaNet state update — CPU reference `src/kernels/attention/deltanet_cpu.*`, **transcribed verbatim from llama.cpp ggml-cpu ops.cpp** (transposed state M[j][i]=S[i][j], scalar+KDA decay, delta rule, 1/sqrt(S_v) readout, GQA iq1=iv1%H_k); verified: write/read-back, beta=0 noop, KDA channel-kill, GQA sharing, independent brute-force cross-check (transpose-aware), real shapes 128/32/16
 - [ ] Flash-Sparse-Attention kernel (block-sparse)
 - [ ] Quantized KV cache (FP8/Q8_0)
-- [ ] RoPE kernel (dim 64, fused into attention)
+- [ ] RoPE kernel (dim 64, fused into attention) — metadata captured: rope.dimension_sections [11,11,10,0], freq_base 1e7, dimension_count 64
 
 **Acceptance Criteria**:
 - [x] All kernels compile with `-Werror` (CPU references; HIP deferred)
@@ -310,7 +310,7 @@
 |-----------|--------|---------------|-------|
 | M1: Foundation | ✅ Complete | 3/3 suites (17 tests) | GGUF parser + validator verified on real 33 GB model, 912/912 tensors |
 | M2: Memory Tier | 🟡 Core Complete | 4/4 suites | Allocators + expert cache + engram streamer verified (incl. real-table e2e); DMA/CPU-pool deferred to M3 |
-| M3: Core Kernels | 🟡 Dequant+MoE+Norm Done | 7/7 suites | CPU dequant BIT-EXACT vs llama.cpp (9/9 types); MoE router/dispatch + RMSNorm/SiLU/GELU verified; HIP kernels + attention pending |
+| M3: Core Kernels | 🟡 Dequant+MoE+Norm+DeltaNet | 8/8 suites | Dequant bit-exact vs llama.cpp (9/9); MoE router + norms + DeltaNet recurrence verified (transcribed from llama.cpp ops.cpp); HIP kernels + sparse attention + RoPE pending |
 | M4: Runtime | ⚪ Not Started | 0/5 | 41 blocks; recurrent pattern RRRF×9+RR |
 | M5: Serving | ⚪ Not Started | 0/5 | Vocab 248,320 |
 | M6: Integration | ⚪ Not Started | 0/4 | Requires GPU unlock |
