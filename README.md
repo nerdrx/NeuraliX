@@ -2,7 +2,7 @@
 
 A standalone C++20 inference + serving engine for **Qwen4-35B-A3B** (GGUF), built for **AMD RX 7900 XTX** (`gfx1100`, RDNA3). No llama.cpp dependency at runtime — every kernel is transcribed or designed from scratch, with the local llama.cpp tree as mathematical ground truth only.
 
-> **Status**: M1–M3 complete (parser, memory tier, kernel library), M4.1 complete (CPU graph executor with verified full 41-block forward pass on real dequantized weights). GPU (HIP) execution lands at M6.
+> **Status**: M1–M4.1 complete (parser, memory tier, kernel library, CPU graph executor with verified full 41-block forward on real weights). **M5 serving layer complete** (tokenizer, chat template, decode core, HTTP/SSE server, OpenAI-compatible API — 23 test suites). GPU (HIP) execution lands at M6.
 
 ## Why
 
@@ -53,6 +53,25 @@ token → embedding (IQ4_NL) → hc_init (broadcast to 4 streams)
 
 Verified end-to-end: **full 41-block forward on real dequantized weights** produces finite, non-degenerate logits on CPU (`tests/test_real_forward`, ~90 s cold).
 
+### Serving layer (M5)
+
+The full request path exists and is tested end-to-end over real TCP sockets — only the 33 GB real-model wiring (`neuralix-serve`) is left:
+
+```
+HTTP request → incremental HTTP/1.1 parser → route dispatch
+  → chat template render (Qwen4 Jinja transcription, byte-exact vs jinja2)
+  → BPE encode (Qwen3.5 pre-tokenizer; 10/10 golden id-exact vs llama-server)
+  → Generator loop (executor forward → sampler → stop conditions)
+  → StreamParser (thinking / tool-call splitting) → SSE delta chunks → [DONE]
+```
+
+- **Sampler** (`src/server/sampler.*`) — greedy / temperature / top-k / top-p / min-p / repetition-penalty; caller-owned RNG so generations are reproducible from a seed.
+- **HTTP server** (`src/server/http*.*`) — single-thread level-triggered `epoll` loop, segment-safe incremental parsing (holds without advancing), keep-alive connection reuse, strict rejection of malformed requests (obs-fold, chunked request bodies, bad versions). Buffered + chunked-SSE response paths.
+- **JSON** (`src/server/json.*`) — minimal strict parser/serializer (rejects leading zeros, trailing commas, unterminated strings), round-trip stable, full `\uXXXX` + surrogate-pair handling.
+- **OpenAI-compatible API** (`src/server/api_server.*`) — `POST /v1/chat/completions` (buffered JSON or `stream:true` SSE), `POST /v1/completions`, `GET /v1/models`, `GET /health`, `GET /metrics`. Strict 400s with OpenAI-style error objects; usage counters; `GenerationBackend` interface keeps the API layer fully testable against a fake backend.
+
+Gotchas encoded in code + tests: chunked SSE responses must **not** carry `Content-Length`; stream-parser deltas are intentionally fragmented across chunks (partial-tag hold window) — clients concatenate, as OpenAI clients do.
+
 ## Build & test
 
 Requires: C++20 compiler, CMake ≥ 3.20. (ROCm/HIP paths are configured but unused until M6.)
@@ -60,7 +79,7 @@ Requires: C++20 compiler, CMake ≥ 3.20. (ROCm/HIP paths are configured but unu
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j$(nproc)
-ctest --test-dir build          # 14 suites; fast path skips real-model tests
+ctest --test-dir build          # 23 suites; fast path skips real-model tests
 
 # Real-model verification (needs the 33 GB GGUF):
 NEURALIX_TEST_GGUF=/path/to/model.gguf ctest --test-dir build
@@ -84,6 +103,8 @@ Every kernel documents its source line-by-line in its header:
 | IMROPE RoPE | `ggml_compute_forward_rope_flt` + mrope cache init (dimension_sections [11,11,10,0], freq_base 1e7) |
 | MoE router | softmax + deterministic top-k (lower index wins ties), counting-sort dispatch |
 | Hyper-connections | `build_hc_mix` / `build_hc_combine` grouped-RMSNorm semantics |
+| BPE tokenizer | Qwen3.5 pre-tokenizer + GPT-2 byte_to_unicode + ignore_merges (llama.cpp transcription; 10/10 golden id-exact vs llama-server `/tokenize`) |
+| Chat template | Jinja template embedded in the GGUF, byte-exact vs jinja2 on 10 golden cases |
 
 ## Roadmap
 
@@ -92,7 +113,8 @@ Every kernel documents its source line-by-line in its header:
 - [x] **M3** — kernel library (all CPU references verified; HIP ports pending)
 - [x] **M4.1** — CPU graph executor + real-weight forward verification
 - [ ] **M4.2–4.5** — HIP graph capture, chunked prefill, radix prefix cache, MTP speculative verifier
-- [ ] **M5** — serving (OpenAI-compatible HTTP/SSE)
+- [x] **M5** — serving layer: BPE tokenizer (golden-verified), chat template (byte-exact), sampler + generation loop, epoll HTTP/SSE server, OpenAI-compatible API (chat/completions + SSE streaming + completions + models + health + metrics)
+- [ ] **M5.5** — `neuralix-serve`: wire the real 33 GB model into `GenerationBackend` + CLI launcher + spec-conformance suite
 - [ ] **M6** — HIP integration on gfx1100 (the GPU unlock)
 
 ## License
