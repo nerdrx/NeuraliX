@@ -72,7 +72,9 @@ endforeach()
 file(GLOB TOOL_SOURCES "tools/*.cpp")
 # neuralix_golden_dequant is a standalone comparison tool (needs prebuilt
 # libggml.a from llama.cpp) — compiled manually, not part of the CMake build.
+# tok_golden needs libcurl + a running llama-server — also manual.
 list(FILTER TOOL_SOURCES EXCLUDE REGEX "neuralix_golden_dequant.cpp$")
+list(FILTER TOOL_SOURCES EXCLUDE REGEX "tok_golden.cpp$")
 foreach(tool_source ${TOOL_SOURCES})
     get_filename_component(tool_name ${tool_source} NAME_WE)
     add_executable(${tool_name} ${tool_source})
