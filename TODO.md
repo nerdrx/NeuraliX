@@ -216,11 +216,11 @@
 - [ ] `GET /v1/models` (model metadata)
 - [ ] `GET /metrics` (telemetry: cache hit rate, tok/s, PCIe bandwidth)
 
-### 5.3 BPE Tokenizer
-- [ ] Load Qwen4 vocab (248,320 tokens)
-- [ ] BPE encoding/decoding
-- [ ] Special token handling (BOS, EOS, PAD)
-- [ ] Streaming-safe incremental encoding
+### 5.3 BPE Tokenizer ✅ (commit f0628a4)
+- [x] Load Qwen4 vocab (248,320 tokens) — GGUF metadata walker (`src/server/tokenizer.cpp`), no mmap, streams the 33 GB file
+- [x] BPE encoding/decoding — Qwen3.5 pre-tokenizer + GPT-2 byte_to_unicode + ignore_merges (llama.cpp transcription); **10/10 golden id-exact agreement with llama-server /tokenize** (`tools/tok_golden.cpp`)
+- [ ] Special token handling (BOS, EOS, PAD) — ids loaded in VocabData (eos=248046, pad=248044); injection lands with the sampler/decode loop
+- [ ] Streaming-safe incremental encoding — not needed for chat serving (decode is per-token); revisit if prompt streaming is added
 
 ### 5.4 Qwen4 Parsers
 - [ ] Thinking block parser (`` extraction)
@@ -316,7 +316,7 @@
 | M2: Memory Tier | 🟡 Core Complete | 4/4 suites | Allocators + expert cache + engram streamer verified (incl. real-table e2e); DMA/CPU-pool deferred to M3 |
 | M3: Core Kernels | 🟡 CPU refs complete | 10/10 suites | Dequant bit-exact vs llama.cpp (9/9); MoE router + norms + DeltaNet + IMROPE RoPE + FSA/lightning-indexer verified (transcribed from llama.cpp ops.cpp/qwen4exp.cpp); HIP GPU ports pending (M6 gate) |
 | M4: Runtime | 🟡 4.1 CPU verified | 14/14 suites | model_plan + hc_cpu + graph executor + REAL-weight 41-block forward verified; FSA-in-executor + 4.2-4.5 at M6 gate |
-| M5: Serving | ⚪ Not Started | 0/5 | Vocab 248,320 |
+| M5: Serving | 🟡 In Progress | 1/5 | 5.3 tokenizer done (golden-verified vs llama-server) |
 | M6: Integration | ⚪ Not Started | 0/4 | Requires GPU unlock |
 
 ---
