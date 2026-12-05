@@ -156,11 +156,15 @@
 **Deliverable**: End-to-end forward pass (CPU-simulated)  
 **ETA**: 2-3 sessions
 
-### 4.1 Graph Executor
-- [ ] Define Qwen4 computation graph (40 layers)
-- [ ] Topological sort for execution order
-- [ ] Dependency tracking (attention → MoE → residual)
-- [ ] CPU-simulated execution for testing
+### 4.1 Graph Executor 🟡 (CPU mock verified; real-weight + GPU paths at M6)
+- [x] Qwen4 computation graph — topology transcribed from llama.cpp qwen4exp.cpp graph() (lines 500-587): embed → hc_init → per-block (hc_mix → sublayer → hc_combine → hc_mix → MoE FFN → hc_combine) → output_hc mixer → logits
+- [x] Runtime model plan (`src/runtime/model_plan.*`): 41 blocks, pattern (RRRF x9)+RR verified against real GGUF inventory; PLE on block 1; hc=4/low_rank=256
+- [x] Hyper-connections CPU reference (`src/runtime/hc_cpu.*`): hc_init/hc_mix/hc_combine/hc_stream_mean grouped-RMSNorm, hand-computed golden tests + double-precision cross-check
+- [x] WeightProvider interface (`src/runtime/graph_executor.*`): abstract tensor retrieval; SyntheticWeightProvider for tests (pre-generated in deterministic order — lazy generation broke determinism, see commit)
+- [x] CPU-simulated execution verified: forward pass on synthetic FP32 tensors, 2-block topology (1R+1F), determinism check (same input → bitwise-same logits)
+- [ ] Real-weight path (GGUF dequant → executor) — needs 33 GB host RAM budget review; deferred
+- [ ] FSA sparse-attention path in executor (currently dense fallback placeholder in CPU mock)
+- [ ] Topological sort / dependency tracking — moot for this fixed topology (sequential graph); revisit if graph becomes data-dependent
 
 ### 4.2 HIP Graph Capture
 - [ ] Capture decode step as HIP Graph
@@ -302,8 +306,8 @@
 
 ## Progress Tracker
 
-**Current Milestone**: M2 (Memory Tier)  
-**Status**: M1 complete ✅  
+**Current Milestone**: M4 (Runtime)  
+**Status**: M1-M3 complete ✅, M4.1 CPU mock verified 🟡  
 **Last Updated**: 2026-12-05
 
 | Milestone | Status | Tests Passing | Notes |
@@ -311,7 +315,7 @@
 | M1: Foundation | ✅ Complete | 3/3 suites (17 tests) | GGUF parser + validator verified on real 33 GB model, 912/912 tensors |
 | M2: Memory Tier | 🟡 Core Complete | 4/4 suites | Allocators + expert cache + engram streamer verified (incl. real-table e2e); DMA/CPU-pool deferred to M3 |
 | M3: Core Kernels | 🟡 CPU refs complete | 10/10 suites | Dequant bit-exact vs llama.cpp (9/9); MoE router + norms + DeltaNet + IMROPE RoPE + FSA/lightning-indexer verified (transcribed from llama.cpp ops.cpp/qwen4exp.cpp); HIP GPU ports pending (M6 gate) |
-| M4: Runtime | ⚪ Not Started | 0/5 | 41 blocks; recurrent pattern RRRF×9+RR |
+| M4: Runtime | 🟡 4.1 CPU mock | 13/13 suites | model_plan + hc_cpu + graph executor verified (synthetic FP32, determinism); real-weight + HIP paths at M6 gate |
 | M5: Serving | ⚪ Not Started | 0/5 | Vocab 248,320 |
 | M6: Integration | ⚪ Not Started | 0/4 | Requires GPU unlock |
 

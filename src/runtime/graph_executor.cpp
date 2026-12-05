@@ -1,0 +1,591 @@
+#include "runtime/graph_executor.hpp"
+#include "runtime/hc_cpu.hpp"
+#include "kernels/quant/dequant_cpu.hpp"
+#include "kernels/moe/moe_router.hpp"
+#include "kernels/norm/norm_activations.hpp"
+#include "kernels/attention/deltanet_cpu.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <numeric>
+#include <random>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+
+namespace neuralix::runtime {
+
+
+
+namespace {
+// Fetch a 2-D matrix tensor from the weight provider (row-major [rows, cols]).
+const float* fetch_matrix(const WeightProvider& w, const std::string& name,
+                          size_t& rows, size_t& cols) {
+    return w.get_tensor(name, rows, cols);
+}
+} // namespace
+
+GraphExecutor::GraphExecutor(const ModelPlan& plan, std::shared_ptr<const WeightProvider> weights)
+    : plan_(plan), weights_(weights) {
+    if (!plan_.valid()) throw std::runtime_error("GraphExecutor: invalid plan");
+    if (!weights_) throw std::runtime_error("GraphExecutor: null weights");
+}
+
+bool GraphExecutor::embed(const int32_t* tokens, int n_tokens, float* emb) const {
+    if (!tokens || !emb || n_tokens <= 0) return false;
+
+    size_t rows, cols;
+    const float* embd = weights_->get_tensor("token_embd.weight", rows, cols);
+    // GGUF layout: [n_embd, vocab] (rows=n_embd, cols=vocab)
+    if (rows != (size_t)plan_.n_embd || cols != (size_t)plan_.vocab) {
+        std::ostringstream e;
+        e << "embed: token_embd shape mismatch (got " << rows << "x" << cols
+          << ", expected " << plan_.n_embd << "x" << plan_.vocab << ")";
+        throw std::runtime_error(e.str());
+    }
+
+    for (int t = 0; t < n_tokens; ++t) {
+        const int32_t tok = tokens[t];
+        if (tok < 0 || tok >= plan_.vocab) {
+            throw std::runtime_error("embed: token out of range");
+        }
+        // GGUF layout: token_embd.weight is [n_embd, vocab] row-major, so
+        // token tok's row is the tok-th COLUMN: embd[i * vocab + tok].
+        for (int i = 0; i < plan_.n_embd; ++i) {
+            emb[(size_t)t * plan_.n_embd + i] = embd[(size_t)i * plan_.vocab + tok];
+        }
+    }
+    return true;
+}
+
+bool GraphExecutor::run_hc_mix(const float* res, const std::string& prefix,
+                               float* mixed, float* inject, int n_tokens) const {
+    // hc_mix: transcribed from qwen4exp.cpp build_hc_mix (lines 360-430).
+    // res: [n_tokens, hc * n_embd], mixed: [n_tokens, n_embd], inject: [n_tokens, hc].
+    // prefix is "blk.N.hc_attn" or "blk.N.hc_ffn" (the sublayer name WITHOUT _norm).
+    // Real GGUF tensor names: blk.N.hc_attn_norm.weight, blk.N.hc_attn_down_inject.weight,
+    // blk.N.hc_attn_up.weight.
+    const std::string w_norm_name = prefix + "_norm.weight";
+    const std::string w_down_name = prefix + "_down_inject.weight";
+    const std::string w_up_name = prefix + "_up.weight";
+
+    size_t r1, c1, r2, c2, r3, c3;
+    const float* w_norm = weights_->get_tensor(w_norm_name, r1, c1);
+    const float* w_down = weights_->get_tensor(w_down_name, r2, c2);
+    const float* w_up = weights_->get_tensor(w_up_name, r3, c3);
+
+    HCParams p;
+    p.n_embd = plan_.n_embd;
+    p.hc = plan_.hc;
+    p.low_rank = plan_.low_rank;
+    p.rms_eps = plan_.rms_eps;
+
+    // hc_mix requires a caller-owned scratch: xn [hc_dim] + lo_inj [LR+hc] +
+    // gate [hc_dim] (see test_hc.cpp sizing HD + OUT + HD).
+    scratch_hc_.resize(p.hc_dim() * 2 + (size_t)p.low_rank + (size_t)p.hc);
+
+    // hc_mix validates shapes internally.
+    return hc_mix(res, w_norm, w_down, w_up, mixed, inject, n_tokens, p, scratch_hc_.data());
+}
+
+bool GraphExecutor::run_hc_combine(float* res, const float* block_out, const float* inject,
+                                   int n_tokens) const {
+    HCParams p;
+    p.n_embd = plan_.n_embd;
+    p.hc = plan_.hc;
+    p.low_rank = plan_.low_rank;
+    p.rms_eps = plan_.rms_eps;
+
+    hc_combine(res, block_out, inject, n_tokens, p);
+    return true;
+}
+
+bool GraphExecutor::run_recurrent_block(int il, const float* mixed, float* out, int n_tokens) const {
+    // Recurrent block: DeltaNet (qwen4exp.cpp build_layer_attn_linear, lines 1098-1228).
+    // mixed: [n_tokens, n_embd], out: [n_tokens, n_embd].
+    // Pipeline: attn_qkv_gate -> conv1d -> silu -> l2norm(q,k) -> delta_net -> norm_gated -> ssm_out.
+    const std::string prefix = "blk." + std::to_string(il);
+    const int n_embd = plan_.n_embd;
+    const int s_v = plan_.ssm_state;
+    const int h_v = plan_.ssm_inner / plan_.ssm_state;
+    const int h_k = plan_.ssm_k_heads;
+    const int conv_ch = 2 * h_k * s_v + h_v * s_v; // = ssm_conv_kernel channels
+    const int conv_k = plan_.ssm_conv_kernel;
+
+    // attn_qkv_gate: [n_embd, conv_ch + ssm_inner]
+    size_t w_qkvz_r, w_qkvz_c; const float* w_qkvz = fetch_matrix(*weights_, prefix + ".attn_qkv_gate.weight", w_qkvz_r, w_qkvz_c);
+    std::vector<float> qkvz((size_t)n_tokens * (conv_ch + plan_.ssm_inner));
+    for (int t = 0; t < n_tokens; ++t) {
+        // W^T * x -> out (matmul: mixed[t] * W_qkvz -> qkvz[t])
+        for (int o = 0; o < conv_ch + plan_.ssm_inner; ++o) {
+            float acc = 0.0f;
+            for (int i = 0; i < n_embd; ++i) {
+                acc += mixed[t * n_embd + i] * w_qkvz[(size_t)i * (conv_ch + plan_.ssm_inner) + o];
+            }
+            qkvz[t * (conv_ch + plan_.ssm_inner) + o] = acc;
+        }
+    }
+
+    // z is the last ssm_inner dims of EACH token's qkvz row.
+    const int qkvz_stride = conv_ch + plan_.ssm_inner;
+    const float* z = qkvz.data() + conv_ch; // token t's z at z[t*qkvz_stride + ...]
+    // qkv holds the conv input for ALL tokens: [n_tokens, conv_ch].
+    std::vector<float> qkv((size_t)n_tokens * conv_ch);
+    for (int t = 0; t < n_tokens; ++t) {
+        std::memcpy(qkv.data() + (size_t)t * conv_ch,
+                    qkvz.data() + (size_t)t * qkvz_stride, conv_ch * sizeof(float));
+        // conv1d: depthwise, kernel [conv_k, conv_ch], applied to the last conv_k-1 tokens.
+        // For simplicity in this CPU reference, we pad the sequence with zeros at the start.
+        // (Real implementation: conv_states carry history across calls.)
+        size_t w_conv_r, w_conv_c; const float* w_conv = fetch_matrix(*weights_, prefix + ".ssm_conv1d.weight", w_conv_r, w_conv_c);
+        std::vector<float> conv_out(conv_ch);
+        for (int c = 0; c < conv_ch; ++c) {
+            float acc = 0.0f;
+            for (int k = 0; k < conv_k; ++k) {
+                const int idx = t - (conv_k - 1) + k;
+                const float inp = (idx >= 0 && idx < n_tokens) ? qkv[(size_t)idx * conv_ch + c] : 0.0f;
+                acc += inp * w_conv[k * conv_ch + c];
+            }
+            conv_out[c] = acc;
+        }
+        // silu
+        kernels::silu(conv_out.data(), conv_out.data(), conv_ch);
+
+        // Split conv_out into q, k, v.
+        const float* q = conv_out.data();
+        const float* k = conv_out.data() + h_k * s_v;
+        const float* v = conv_out.data() + 2 * h_k * s_v;
+
+        // L2 normalize q and k (per head).
+        const float eps = plan_.rms_eps;
+        for (int h = 0; h < h_k; ++h) {
+            float* qh = (float*)q + h * s_v;
+            float norm_sq = 0.0f;
+            for (int i = 0; i < s_v; ++i) norm_sq += qh[i] * qh[i];
+            const float inv = 1.0f / std::sqrt(norm_sq + eps);
+            for (int i = 0; i < s_v; ++i) qh[i] *= inv;
+        }
+        for (int h = 0; h < h_k; ++h) {
+            float* kh = (float*)k + h * s_v;
+            float norm_sq = 0.0f;
+            for (int i = 0; i < s_v; ++i) norm_sq += kh[i] * kh[i];
+            const float inv = 1.0f / std::sqrt(norm_sq + eps);
+            for (int i = 0; i < s_v; ++i) kh[i] *= inv;
+        }
+
+        // DeltaNet state (per-head transposed matrix [s_v, s_v]).
+        // Mock: zero state per forward call (cross-call state is M6 territory).
+        // NOTE: was static thread_local — that made repeated forwards
+        // non-deterministic (state carried over between calls).
+        std::vector<float> state((size_t)h_v * s_v * s_v, 0.0f);
+
+        // Beta and alpha (per v-head).
+        size_t w_beta_alpha_r, w_beta_alpha_c; const float* w_beta_alpha = fetch_matrix(*weights_, prefix + ".ssm_beta_alpha.weight", w_beta_alpha_r, w_beta_alpha_c);
+        std::vector<float> beta_alpha(2 * h_v);
+        for (int h = 0; h < h_v; ++h) {
+            float acc = 0.0f;
+            for (int i = 0; i < n_embd; ++i) {
+                acc += mixed[t * n_embd + i] * w_beta_alpha[(size_t)i * 2 * h_v + h];
+            }
+            beta_alpha[h] = acc;
+            beta_alpha[h + h_v] = acc; // alpha = beta (simplified mock; real uses ssm_dt.bias + softplus)
+        }
+
+        // sigmoid(beta)
+        for (int h = 0; h < h_v; ++h) {
+            beta_alpha[h] = 1.0f / (1.0f + std::exp(-beta_alpha[h]));
+        }
+
+        // DeltaNet sequence (gated_delta_net_seq).
+        kernels::DeltaNetConfig dn_cfg;
+        dn_cfg.s_v = s_v;
+        dn_cfg.h_v = h_v;
+        dn_cfg.h_k = h_k;
+
+        std::vector<float> attn_out(n_tokens * h_v * s_v);
+        const float* gate = nullptr; // scalar gate mode: use ssm_a * softplus(alpha + ssm_dt.bias)
+        const float* ssm_a = weights_->get_tensor_1d(prefix + ".ssm_a");
+        const float* ssm_dt_bias = weights_->get_tensor_1d(prefix + ".ssm_dt.bias");
+        std::vector<float> gate_vals(n_tokens * h_v);
+        for (int tt = 0; tt < n_tokens; ++tt) {
+            for (int h = 0; h < h_v; ++h) {
+                float alpha = beta_alpha[h + h_v]; // simplified
+                alpha += ssm_dt_bias[h];
+                alpha = std::log(1.0f + std::exp(alpha)); // softplus
+                gate_vals[tt * h_v + h] = alpha * ssm_a[h];
+            }
+        }
+        gate = gate_vals.data();
+
+        kernels::gated_delta_net_seq(
+            q, k, v, gate, false /*kda*/, beta_alpha.data(),
+            state.data(), attn_out.data() + t * h_v * s_v, 1 /*num_tokens*/, dn_cfg);
+
+        // norm_gated: RMSNorm(attn_out) * sigmoid(z).
+        const float* w_ssm_norm = weights_->get_tensor_1d(prefix + ".ssm_norm.weight");
+        float* attn_head = attn_out.data() + t * h_v * s_v;
+        for (int h = 0; h < h_v; ++h) {
+            float* head = attn_head + h * s_v;
+            kernels::rms_norm(head, w_ssm_norm + h * s_v, plan_.rms_eps, s_v);
+            for (int i = 0; i < s_v; ++i) {
+                head[i] *= 1.0f / (1.0f + std::exp(-z[(size_t)t * qkvz_stride + (size_t)h * s_v + i]));
+            }
+        }
+
+        // ssm_out: [ssm_inner, n_embd] matmul.
+        size_t w_ssm_out_r, w_ssm_out_c; const float* w_ssm_out = fetch_matrix(*weights_, prefix + ".ssm_out.weight", w_ssm_out_r, w_ssm_out_c);
+        for (int o = 0; o < n_embd; ++o) {
+            float acc = 0.0f;
+            for (int i = 0; i < plan_.ssm_inner; ++i) {
+                acc += attn_head[i] * w_ssm_out[(size_t)i * n_embd + o];
+            }
+            out[t * n_embd + o] = acc;
+        }
+    }
+
+    return true;
+}
+
+bool GraphExecutor::run_sparse_attention_block(int il, const float* mixed, float* out, int n_tokens) const {
+    // Sparse attention block: QSA with lightning indexer (qwen4exp.cpp build_layer_attn, lines 800-998).
+    // For this CPU reference, we implement a simplified version:
+    //   attn_q, attn_k, attn_v -> RoPE -> flash-sparse-attention -> attn_output.
+    // (Full QSA k-pool + indexer selection is complex; we do dense attention as a placeholder.)
+    const std::string prefix = "blk." + std::to_string(il);
+    const int n_embd = plan_.n_embd;
+    const int head_dim = plan_.head_dim;
+    const int n_head_q = plan_.n_head_q;
+    const int n_head_kv = plan_.n_head_kv;
+
+    // attn_q: [n_embd, 2 * head_dim * n_head_q] (q + gate fused).
+    size_t w_q_r, w_q_c; const float* w_q = fetch_matrix(*weights_, prefix + ".attn_q.weight", w_q_r, w_q_c);
+    std::vector<float> q_gate((size_t)n_tokens * 2 * head_dim * n_head_q);
+    for (int t = 0; t < n_tokens; ++t) {
+        for (int o = 0; o < 2 * head_dim * n_head_q; ++o) {
+            float acc = 0.0f;
+            for (int i = 0; i < n_embd; ++i) {
+                acc += mixed[t * n_embd + i] * w_q[(size_t)i * 2 * head_dim * n_head_q + o];
+            }
+            q_gate[t * 2 * head_dim * n_head_q + o] = acc;
+        }
+    }
+
+    // Split q and gate.
+    std::vector<float> q(n_tokens * head_dim * n_head_q);
+    std::vector<float> gate(n_tokens * head_dim * n_head_q);
+    for (int t = 0; t < n_tokens; ++t) {
+        std::memcpy(q.data() + t * head_dim * n_head_q, q_gate.data() + t * 2 * head_dim * n_head_q,
+                    head_dim * n_head_q * sizeof(float));
+        std::memcpy(gate.data() + t * head_dim * n_head_q,
+                    q_gate.data() + t * 2 * head_dim * n_head_q + head_dim * n_head_q,
+                    head_dim * n_head_q * sizeof(float));
+    }
+
+    // attn_k, attn_v: [n_embd, head_dim * n_head_kv].
+    size_t w_k_r, w_k_c; const float* w_k = fetch_matrix(*weights_, prefix + ".attn_k.weight", w_k_r, w_k_c);
+    size_t w_v_r, w_v_c; const float* w_v = fetch_matrix(*weights_, prefix + ".attn_v.weight", w_v_r, w_v_c);
+    std::vector<float> k(n_tokens * head_dim * n_head_kv);
+    std::vector<float> v(n_tokens * head_dim * n_head_kv);
+    for (int t = 0; t < n_tokens; ++t) {
+        for (int o = 0; o < head_dim * n_head_kv; ++o) {
+            float acc_k = 0.0f, acc_v = 0.0f;
+            for (int i = 0; i < n_embd; ++i) {
+                acc_k += mixed[t * n_embd + i] * w_k[(size_t)i * head_dim * n_head_kv + o];
+                acc_v += mixed[t * n_embd + i] * w_v[(size_t)i * head_dim * n_head_kv + o];
+            }
+            k[t * head_dim * n_head_kv + o] = acc_k;
+            v[t * head_dim * n_head_kv + o] = acc_v;
+        }
+    }
+
+    // Dense attention (simplified, no RoPE, no k-pool):
+    //   for each query head, attend to all keys (GQA: q_head -> kv_head = q_head % n_head_kv).
+    std::vector<float> attn_out(n_tokens * head_dim * n_head_q);
+    for (int hq = 0; hq < n_head_q; ++hq) {
+        const int hkv = hq % n_head_kv;
+        for (int t = 0; t < n_tokens; ++t) {
+            // scores[t'] = dot(q[t, hq], k[t', hkv]) / sqrt(head_dim)
+            std::vector<float> scores(n_tokens);
+            for (int tp = 0; tp < n_tokens; ++tp) {
+                float dot = 0.0f;
+                for (int i = 0; i < head_dim; ++i) {
+                    dot += q[t * head_dim * n_head_q + hq * head_dim + i] *
+                           k[tp * head_dim * n_head_kv + hkv * head_dim + i];
+                }
+                scores[tp] = dot / std::sqrt((float)head_dim);
+            }
+            // softmax
+            const float max_s = *std::max_element(scores.begin(), scores.end());
+            float sum_exp = 0.0f;
+            for (auto& s : scores) {
+                s = std::exp(s - max_s);
+                sum_exp += s;
+            }
+            for (auto& s : scores) s /= sum_exp;
+
+            // weighted sum of v
+            for (int i = 0; i < head_dim; ++i) {
+                float acc = 0.0f;
+                for (int tp = 0; tp < n_tokens; ++tp) {
+                    acc += scores[tp] * v[tp * head_dim * n_head_kv + hkv * head_dim + i];
+                }
+                attn_out[t * head_dim * n_head_q + hq * head_dim + i] = acc;
+            }
+        }
+    }
+
+    // Gate the attention output.
+    for (size_t i = 0; i < attn_out.size(); ++i) {
+        attn_out[i] *= 1.0f / (1.0f + std::exp(-gate[i]));
+    }
+
+    // attn_output: [n_head_q * head_dim, n_embd].
+    size_t w_attn_out_r, w_attn_out_c; const float* w_attn_out = fetch_matrix(*weights_, prefix + ".attn_output.weight", w_attn_out_r, w_attn_out_c);
+    for (int t = 0; t < n_tokens; ++t) {
+        for (int o = 0; o < n_embd; ++o) {
+            float acc = 0.0f;
+            for (int i = 0; i < n_head_q * head_dim; ++i) {
+                acc += attn_out[t * n_head_q * head_dim + i] *
+                       w_attn_out[(size_t)i * n_embd + o];
+            }
+            out[t * n_embd + o] = acc;
+        }
+    }
+
+    return true;
+}
+
+bool GraphExecutor::run_moe_ffn(int il, const float* mixed, float* out, int n_tokens) const {
+    // MoE FFN: router -> top-k experts -> shared expert (qwen4exp.cpp build_layer_ffn, lines 1230-1286).
+    const std::string prefix = "blk." + std::to_string(il);
+    const int n_embd = plan_.n_embd;
+    const int n_experts = plan_.block(il)->n_experts;
+    const int expert_used = plan_.block(il)->expert_used;
+    const int expert_ffn = plan_.block(il)->expert_ffn;
+    const bool has_shared = plan_.block(il)->shared_expert;
+
+    std::fill(out, out + (size_t)n_tokens * n_embd, 0.0f); // accumulate target must start at zero
+
+    // Router: ffn_gate_inp [n_embd, n_experts] -> softmax -> top-k.
+    size_t w_router_r, w_router_c; const float* w_router = fetch_matrix(*weights_, prefix + ".ffn_gate_inp.weight", w_router_r, w_router_c);
+    std::vector<float> expert_scores(n_experts);
+    for (int t = 0; t < n_tokens; ++t) {
+        for (int e = 0; e < n_experts; ++e) {
+            float acc = 0.0f;
+            for (int i = 0; i < n_embd; ++i) {
+                acc += mixed[t * n_embd + i] * w_router[(size_t)i * n_experts + e];
+            }
+            expert_scores[e] = acc;
+        }
+
+        // softmax + top-k.
+        std::vector<float> probs(n_experts);
+        kernels::router_softmax(expert_scores.data(), probs.data(), n_experts);
+
+        std::vector<uint32_t> sel_idx(expert_used);
+        std::vector<float> sel_w(expert_used);
+        std::vector<float> sel_p(expert_used);
+        kernels::router_top_k(probs.data(), n_experts, expert_used,
+                              sel_idx.data(), sel_w.data(), sel_p.data());
+
+        // Expert GEMMs (simplified: for each selected expert, run gate/up -> silu -> down).
+        for (int s = 0; s < expert_used; ++s) {
+            const int e = sel_idx[s];
+            const float w = sel_w[s];
+
+            // Stacked expert tensors: gate/up [n_embd, expert_ffn, n_experts],
+            // down [expert_ffn, n_embd, n_experts] — elem(i,f,e) at ((i*ffn)+f)*E+e.
+            size_t w_gate_r, w_gate_c; const float* w_gate = fetch_matrix(*weights_, prefix + ".ffn_gate_exps.weight", w_gate_r, w_gate_c);
+            size_t w_up_r, w_up_c; const float* w_up = fetch_matrix(*weights_, prefix + ".ffn_up_exps.weight", w_up_r, w_up_c);
+            size_t w_down_r, w_down_c; const float* w_down = fetch_matrix(*weights_, prefix + ".ffn_down_exps.weight", w_down_r, w_down_c);
+
+            // gate: [n_embd, expert_ffn], up: [n_embd, expert_ffn], down: [expert_ffn, n_embd]
+            std::vector<float> gate_out(expert_ffn), up_out(expert_ffn);
+            for (int f = 0; f < expert_ffn; ++f) {
+                float acc_g = 0.0f, acc_u = 0.0f;
+                for (int i = 0; i < n_embd; ++i) {
+                    acc_g += mixed[t * n_embd + i] * w_gate[((size_t)i * expert_ffn + f) * n_experts + e];
+                    acc_u += mixed[t * n_embd + i] * w_up[((size_t)i * expert_ffn + f) * n_experts + e];
+                }
+                gate_out[f] = acc_g;
+                up_out[f] = acc_u;
+            }
+            kernels::silu(gate_out.data(), gate_out.data(), expert_ffn);
+            for (int f = 0; f < expert_ffn; ++f) gate_out[f] *= up_out[f];
+
+            // down: expert_ffn -> n_embd
+            for (int o = 0; o < n_embd; ++o) {
+                float acc = 0.0f;
+                for (int f = 0; f < expert_ffn; ++f) {
+                    acc += gate_out[f] * w_down[((size_t)f * n_embd + o) * n_experts + e];
+                }
+                out[t * n_embd + o] += w * acc;
+            }
+        }
+    }
+
+    // Shared expert (if present): same structure, but gated by sigmoid(ffn_gate_inp_shexp).
+    if (has_shared) {
+        size_t w_gate_r, w_gate_c; const float* w_gate = fetch_matrix(*weights_, prefix + ".ffn_gate_shexp.weight", w_gate_r, w_gate_c);
+        size_t w_up_r, w_up_c; const float* w_up = fetch_matrix(*weights_, prefix + ".ffn_up_shexp.weight", w_up_r, w_up_c);
+        size_t w_down_r, w_down_c; const float* w_down = fetch_matrix(*weights_, prefix + ".ffn_down_shexp.weight", w_down_r, w_down_c);
+        const float* w_shexp_gate = weights_->get_tensor_1d(prefix + ".ffn_gate_inp_shexp.weight");
+
+        for (int t = 0; t < n_tokens; ++t) {
+            std::vector<float> gate_out(expert_ffn), up_out(expert_ffn);
+            for (int f = 0; f < expert_ffn; ++f) {
+                float acc_g = 0.0f, acc_u = 0.0f;
+                for (int i = 0; i < n_embd; ++i) {
+                    acc_g += mixed[t * n_embd + i] * w_gate[(size_t)i * expert_ffn + f];
+                    acc_u += mixed[t * n_embd + i] * w_up[(size_t)i * expert_ffn + f];
+                }
+                gate_out[f] = acc_g;
+                up_out[f] = acc_u;
+            }
+            kernels::silu(gate_out.data(), gate_out.data(), expert_ffn);
+            for (int f = 0; f < expert_ffn; ++f) gate_out[f] *= up_out[f];
+
+            std::vector<float> shared_out(n_embd);
+            for (int o = 0; o < n_embd; ++o) {
+                float acc = 0.0f;
+                for (int f = 0; f < expert_ffn; ++f) {
+                    acc += gate_out[f] * w_down[(size_t)f * n_embd + o];
+                }
+                shared_out[o] = acc;
+            }
+
+            // Gate: sigmoid(mixed * w_shexp_gate)
+            float shexp_gate_logit = 0.0f;
+            for (int i = 0; i < n_embd; ++i) {
+                shexp_gate_logit += mixed[t * n_embd + i] * w_shexp_gate[i];
+            }
+            const float shexp_gate = 1.0f / (1.0f + std::exp(-shexp_gate_logit));
+
+            for (int o = 0; o < n_embd; ++o) {
+                out[t * n_embd + o] += shexp_gate * shared_out[o];
+            }
+        }
+    }
+
+    return true;
+}
+
+bool GraphExecutor::run_final_mixer(const float* res, float* logits, int n_tokens) const {
+    // Final mixer: output_hc_{norm,up,down} (qwen4exp.cpp lines 576-587).
+    // res: [n_tokens, hc * n_embd], logits: [n_tokens, vocab].
+    HCParams p;
+    p.n_embd = plan_.n_embd;
+    p.hc = plan_.hc;
+    p.low_rank = plan_.low_rank;
+    p.rms_eps = plan_.rms_eps;
+
+    size_t n_r, n_c; const float* w_norm = weights_->get_tensor("output_hc_norm.weight", n_r, n_c);
+    size_t w_up_r, w_up_c; const float* w_up = fetch_matrix(*weights_, "output_hc_up.weight", w_up_r, w_up_c);
+    size_t w_down_r, w_down_c; const float* w_down = fetch_matrix(*weights_, "output_hc_down.weight", w_down_r, w_down_c);
+
+    // Final mixer: no inject rows (hc_mix_final path: down = [hc_dim, low_rank]).
+    std::vector<float> mixed(n_tokens * plan_.n_embd);
+    scratch_hc_.resize(p.hc_dim() * 2 + (size_t)p.low_rank);
+    hc_mix_final(res, w_norm, w_down, w_up, mixed.data(), n_tokens, p, scratch_hc_.data());
+
+    // output: [n_embd, vocab] matmul.
+    size_t w_out_r, w_out_c; const float* w_out = fetch_matrix(*weights_, "output.weight", w_out_r, w_out_c);
+    for (int t = 0; t < n_tokens; ++t) {
+        for (int v = 0; v < plan_.vocab; ++v) {
+            float acc = 0.0f;
+            for (int i = 0; i < plan_.n_embd; ++i) {
+                acc += mixed[t * plan_.n_embd + i] * w_out[(size_t)i * plan_.vocab + v];
+            }
+            logits[t * plan_.vocab + v] = acc;
+        }
+    }
+
+    return true;
+}
+
+bool GraphExecutor::forward(const int32_t* tokens, int n_tokens, float* logits_out,
+                            const ForwardConfig& cfg) const {
+    if (!tokens || !logits_out || n_tokens <= 0) return false;
+    (void)cfg; // reserved for future use (determinism, seed, etc.)
+
+    try {
+        // Allocate scratch buffers (once per call; could be optimized with a pool).
+    emb_scratch_.resize((size_t)n_tokens * plan_.n_embd);
+    res_scratch_.resize((size_t)n_tokens * plan_.hc * plan_.n_embd);
+    mixed_scratch_.resize((size_t)n_tokens * plan_.n_embd);
+    inject_scratch_.resize((size_t)n_tokens * plan_.hc);
+    sublayer_out_.resize((size_t)n_tokens * plan_.n_embd);
+
+    // Embedding lookup.
+    if (!embed(tokens, n_tokens, emb_scratch_.data())) return false;
+
+    // hc_init: broadcast embedding to hc streams.
+    HCParams p;
+    p.n_embd = plan_.n_embd;
+    p.hc = plan_.hc;
+    p.low_rank = plan_.low_rank;
+    p.rms_eps = plan_.rms_eps;
+    hc_init(emb_scratch_.data(), res_scratch_.data(), n_tokens, p);
+
+    // Per-block forward.
+    for (int il = 0; il < plan_.n_layers; ++il) {
+        const BlockPlan* b = plan_.block(il);
+        if (!b) {
+            std::cerr << "block(" << il << ") is null\n";
+            return false;
+        }
+
+        // hc_mix.
+        const std::string prefix = "blk." + std::to_string(il);
+        if (!run_hc_mix(res_scratch_.data(), prefix + ".hc_attn",
+                        mixed_scratch_.data(), inject_scratch_.data(), n_tokens)) {
+            std::cerr << "run_hc_mix failed at block " << il << "\n";
+            return false;
+        }
+
+        // Sublayer: recurrent or sparse attention.
+        if (b->kind == LayerKind::Recurrent) {
+            if (!run_recurrent_block(il, mixed_scratch_.data(), sublayer_out_.data(), n_tokens)) {
+                return false;
+            }
+        } else {
+            if (!run_sparse_attention_block(il, mixed_scratch_.data(), sublayer_out_.data(), n_tokens)) {
+                return false;
+            }
+        }
+
+        // hc_combine: add sublayer output to residual.
+        if (!run_hc_combine(res_scratch_.data(), sublayer_out_.data(),
+                            inject_scratch_.data(), n_tokens)) {
+            return false;
+        }
+
+        // FFN (MoE + shared expert).
+        if (!run_hc_mix(res_scratch_.data(), prefix + ".hc_ffn",
+                        mixed_scratch_.data(), inject_scratch_.data(), n_tokens)) {
+            return false;
+        }
+        if (!run_moe_ffn(il, mixed_scratch_.data(), sublayer_out_.data(), n_tokens)) {
+            return false;
+        }
+        if (!run_hc_combine(res_scratch_.data(), sublayer_out_.data(),
+                            inject_scratch_.data(), n_tokens)) {
+            return false;
+        }
+    }
+
+    // Final mixer + logits.
+    return run_final_mixer(res_scratch_.data(), logits_out, n_tokens);
+
+    } catch (const std::exception& e) {
+        std::cerr << "GraphExecutor::forward exception: " << e.what() << std::endl;
+        return false;
+    }
+}
+
+bool GraphExecutor::decode_step(int32_t token, float* logits_out, const ForwardConfig& cfg) const {
+    return forward(&token, 1, logits_out, cfg);
+}
+
+} // namespace neuralix::runtime

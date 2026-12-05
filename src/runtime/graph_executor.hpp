@@ -1,0 +1,319 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <map>
+#include <memory>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "runtime/model_plan.hpp"
+
+namespace neuralix::runtime {
+
+struct HCParams; // fwd decl
+
+// WeightProvider: abstracts tensor retrieval for the graph executor.
+// All tensors are expected as FP32, row-major [rows, cols], unless noted.
+// Rows are the OUTPUT dimension (matmul: W^T * x -> out).
+//
+// Naming convention matches the real Qwen4 GGUF files:
+//   blk.N.hc_attn_norm.weight     [hc_dim]
+//   blk.N.hc_attn_down_inject     [hc_dim, low_rank + hc]  (combined rows)
+//   blk.N.hc_attn_up.weight       [low_rank, hc_dim]
+//   blk.N.ssm_norm.weight         [h_v]
+//   blk.N.ssm_a                   [h_v]
+//   blk.N.ssm_dt.bias             [h_v]
+//   blk.N.attn_qkv_gate.weight    [n_embd, 2048 * h_v * S]  (Q, K, V fused)
+//   ... etc.
+//
+// The executor calls get_tensor(name) -> float* (const), row-major.
+// Throws std::runtime_error on missing tensor (no silent zeros).
+
+class WeightProvider {
+public:
+    virtual ~WeightProvider() = default;
+
+    // Retrieve a tensor as FP32, row-major [rows, cols].
+    // The pointer is owned by the provider; the executor does not delete it.
+    virtual const float* get_tensor(const std::string& name, size_t& rows, size_t& cols) const = 0;
+
+    // Convenience overload for 1-D vectors (norms, biases).
+    const float* get_tensor_1d(const std::string& name, size_t& len) const {
+        size_t r, c;
+        const float* p = get_tensor(name, r, c);
+        if (r != 1 && c != 1) {
+            throw std::runtime_error("WeightProvider: " + name + " is not 1D");
+        }
+        len = (r == 1) ? c : r;
+        return p;
+    }
+
+    // Retrieve a 1-D vector by length check only.
+    const float* get_tensor_1d(const std::string& name) const {
+        size_t len;
+        return get_tensor_1d(name, len);
+    }
+};
+
+// Synthetic weight provider for tests: generates random FP32 weights with a seed.
+// Exposed in the header for tests.
+class SyntheticWeightProvider : public WeightProvider {
+public:
+    SyntheticWeightProvider(const ModelPlan& plan, int seed) : plan_(plan), rng_(seed) {
+        // PRE-GENERATE all tensors in deterministic order so that repeated
+        // forwards see identical weights regardless of request order.
+        // (Lazy generation would shift the RNG stream between calls.)
+        pregenerate_all();
+    }
+
+    const float* get_tensor(const std::string& name, size_t& rows, size_t& cols) const override {
+        // All tensors are pre-generated in the constructor (deterministic order).
+        auto it = tensors_.find(name);
+        if (it == tensors_.end()) {
+            throw std::runtime_error("SyntheticWeightProvider: unknown tensor " + name);
+        }
+        rows = it->second.rows;
+        cols = it->second.cols;
+        return it->second.data.data();
+    }
+private:
+    struct TensorData {
+        std::vector<float> data;
+        size_t rows, cols;
+    };
+
+    // Generate all tensors the executor will request, in deterministic order.
+    void pregenerate_all() {
+        // Global tensors.
+        gen_tensor("token_embd.weight");
+        gen_tensor("output.weight");
+        gen_tensor("output_hc_norm.weight");
+        gen_tensor("output_hc_up.weight");
+        gen_tensor("output_hc_down.weight");
+
+        // Per-block tensors.
+        for (const auto& b : plan_.blocks) {
+            const std::string pfx = "blk." + std::to_string(b.index);
+
+            // hc tensors (attn + ffn).
+            gen_tensor(pfx + ".hc_attn_norm.weight");
+            gen_tensor(pfx + ".hc_attn_down_inject.weight");
+            gen_tensor(pfx + ".hc_attn_up.weight");
+            gen_tensor(pfx + ".hc_ffn_norm.weight");
+            gen_tensor(pfx + ".hc_ffn_down_inject.weight");
+            gen_tensor(pfx + ".hc_ffn_up.weight");
+
+            // MoE router + experts.
+            gen_tensor(pfx + ".ffn_gate_inp.weight");
+            gen_tensor(pfx + ".ffn_gate_exps.weight");
+            gen_tensor(pfx + ".ffn_up_exps.weight");
+            gen_tensor(pfx + ".ffn_down_exps.weight");
+            gen_tensor(pfx + ".ffn_gate_inp_shexp.weight");
+            gen_tensor(pfx + ".ffn_gate_shexp.weight");
+            gen_tensor(pfx + ".ffn_up_shexp.weight");
+            gen_tensor(pfx + ".ffn_down_shexp.weight");
+
+            // Recurrent block tensors.
+            if (b.kind == LayerKind::Recurrent) {
+                gen_tensor(pfx + ".attn_qkv_gate.weight");
+                gen_tensor(pfx + ".ssm_conv1d.weight");
+                gen_tensor(pfx + ".ssm_beta_alpha.weight");
+                gen_tensor(pfx + ".ssm_a");
+                gen_tensor(pfx + ".ssm_dt.bias");
+                gen_tensor(pfx + ".ssm_norm.weight");
+                gen_tensor(pfx + ".ssm_out.weight");
+            }
+            // Sparse attention block tensors.
+            else {
+                gen_tensor(pfx + ".attn_q.weight");
+                gen_tensor(pfx + ".attn_k.weight");
+                gen_tensor(pfx + ".attn_v.weight");
+                gen_tensor(pfx + ".attn_output.weight");
+            }
+        }
+    }
+
+    // Generate one tensor by name (shape inferred from name + plan).
+    void gen_tensor(const std::string& name) {
+        if (tensors_.count(name)) return; // already generated
+
+        size_t r = 0, c = 0;
+        infer_shape(name, r, c);
+        if (r == 0 || c == 0) {
+            throw std::runtime_error("SyntheticWeightProvider: cannot infer shape for " + name);
+        }
+
+        std::vector<float> data(r * c);
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+        for (auto& x : data) x = dist(rng_);
+
+        tensors_.emplace(name, TensorData{std::move(data), r, c});
+    }
+
+    // Infer shape from tensor name + plan.
+    void infer_shape(const std::string& name, size_t& r, size_t& c) const {
+        r = 0; c = 0;
+        // token_embd GGUF layout is [n_embd, vocab].
+        if (name.find("token_embd") != std::string::npos) {
+            r = plan_.n_embd; c = plan_.vocab;
+        } else if (name.find("output.weight") != std::string::npos) {
+            r = plan_.n_embd; c = plan_.vocab;
+        } else if (name.find("hc_attn_norm") != std::string::npos ||
+                   name.find("hc_ffn_norm") != std::string::npos) {
+            r = 1; c = (size_t)plan_.hc * plan_.n_embd;
+        } else if (name.find("hc_attn_up") != std::string::npos ||
+                   name.find("hc_ffn_up") != std::string::npos) {
+            r = (size_t)plan_.low_rank; c = (size_t)plan_.hc * plan_.n_embd;
+        } else if (name.find("hc_attn_down_inject") != std::string::npos ||
+                   name.find("hc_ffn_down_inject") != std::string::npos) {
+            r = (size_t)plan_.hc * plan_.n_embd; c = (size_t)(plan_.low_rank + plan_.hc);
+        }
+        // MoE expert weights are stacked 3-D tensors.
+        if (name.find("ffn_gate_exps") != std::string::npos ||
+            name.find("ffn_up_exps") != std::string::npos) {
+            const BlockPlan* b = &plan_.blocks[0];
+            r = (size_t)plan_.n_embd * b->expert_ffn;
+            c = (size_t)b->n_experts;
+        } else if (name.find("ffn_down_exps") != std::string::npos) {
+            const BlockPlan* b = &plan_.blocks[0];
+            r = (size_t)b->expert_ffn * plan_.n_embd;
+            c = (size_t)b->n_experts;
+        }
+        // Attention block tensors.
+        if (name.find("attn_q.weight") != std::string::npos) {
+            r = plan_.n_embd; c = 2 * plan_.head_dim * plan_.n_head_q;
+        } else if (name.find("attn_k.weight") != std::string::npos ||
+                   name.find("attn_v.weight") != std::string::npos) {
+            r = plan_.n_embd; c = plan_.head_dim * plan_.n_head_kv;
+        } else if (name.find("attn_output.weight") != std::string::npos) {
+            r = plan_.n_head_q * plan_.head_dim; c = plan_.n_embd;
+        }
+        // Recurrent block tensors.
+        else if (name.find("attn_qkv_gate.weight") != std::string::npos) {
+            const int conv_ch = 2 * plan_.ssm_k_heads * plan_.ssm_state + plan_.ssm_inner;
+            r = plan_.n_embd; c = conv_ch + plan_.ssm_inner;
+        } else if (name.find("ssm_out.weight") != std::string::npos) {
+            r = plan_.ssm_inner; c = plan_.n_embd;
+        } else if (name.find("ssm_beta_alpha.weight") != std::string::npos) {
+            r = plan_.n_embd; c = 2 * (plan_.ssm_inner / plan_.ssm_state);
+        } else if (name.find("ssm_conv1d.weight") != std::string::npos) {
+            const int conv_ch = 2 * plan_.ssm_k_heads * plan_.ssm_state + plan_.ssm_inner;
+            r = plan_.ssm_conv_kernel; c = conv_ch;
+        }
+        // Per-head 1-D tensors.
+        else if (name.find("ssm_a") != std::string::npos ||
+                 name.find("ssm_dt.bias") != std::string::npos ||
+                 name.find("ssm_norm.weight") != std::string::npos) {
+            r = 1; c = plan_.ssm_inner / plan_.ssm_state;
+        }
+        // Shared expert gate: [n_embd] per token.
+        else if (name.find("ffn_gate_inp_shexp") != std::string::npos) {
+            r = 1; c = plan_.n_embd;
+        }
+        // Router logits: [n_embd, n_experts].
+        else if (name.find("ffn_gate_inp") != std::string::npos) {
+            const BlockPlan* b = &plan_.blocks[0];
+            r = plan_.n_embd; c = b->n_experts;
+        }
+        // Shared expert matrices.
+        else if (name.find("ffn_gate_shexp") != std::string::npos ||
+                 name.find("ffn_up_shexp") != std::string::npos) {
+            const BlockPlan* b = &plan_.blocks[0];
+            r = plan_.n_embd; c = b->expert_ffn;
+        } else if (name.find("ffn_down_shexp") != std::string::npos) {
+            const BlockPlan* b = &plan_.blocks[0];
+            r = b->expert_ffn; c = plan_.n_embd;
+        }
+        // Output mixer.
+        else if (name.find("output_hc_norm") != std::string::npos) {
+            r = 1; c = (size_t)plan_.hc * plan_.n_embd;
+        } else if (name.find("output_hc_up") != std::string::npos) {
+            r = plan_.low_rank; c = (size_t)plan_.hc * plan_.n_embd;
+        } else if (name.find("output_hc_down") != std::string::npos) {
+            r = (size_t)plan_.hc * plan_.n_embd; c = plan_.low_rank;
+        }
+    }
+
+    ModelPlan plan_;
+    std::map<std::string, TensorData> tensors_;
+    std::mt19937 rng_;
+};
+
+// Forward-pass configuration (runtime knobs, not model geometry).
+struct ForwardConfig {
+    int max_tokens = 1;        // batch size (n_seq_tokens * n_seqs, but we only do n_seqs=1)
+    bool deterministic = true; // enforce reproducible order (for now always true)
+    int seed = 42;             // for test-only synthetic weights
+};
+
+// GraphExecutor: runs a Qwen4-35B-A3B forward pass on CPU tensors.
+// Topology transcribed from qwen4exp.cpp graph() (lines 500-587).
+class GraphExecutor {
+public:
+    GraphExecutor(const ModelPlan& plan, std::shared_ptr<const WeightProvider> weights);
+
+    // Run a forward pass.
+    //   tokens: [n_tokens] int32 token IDs
+    //   logits_out: [n_tokens, vocab] FP32 logits (caller-allocated)
+    // Returns true on success, false on shape error / missing tensor.
+    bool forward(const int32_t* tokens, int n_tokens, float* logits_out,
+                 const ForwardConfig& cfg = ForwardConfig{}) const;
+
+    // Single-token decode (convenience wrapper for forward with n_tokens=1).
+    bool decode_step(int32_t token, float* logits_out,
+                     const ForwardConfig& cfg = ForwardConfig{}) const;
+
+    // Plan accessor (for tests / diagnostics).
+    const ModelPlan& plan() const { return plan_; }
+    const WeightProvider& weights() const { return *weights_; }
+
+    // Public for testing.
+    bool embed(const int32_t* tokens, int n_tokens, float* emb) const;
+
+    // Retrieve a 2-D matrix tensor. Returns pointer to row-major [rows, cols] data.
+    const float* get_matrix(const std::string& name, size_t& rows, size_t& cols) const {
+        return weights_->get_tensor(name, rows, cols);
+    }
+
+    // Retrieve a 1-D vector tensor (norms, biases).
+    const float* get_vector(const std::string& name, size_t& len) const {
+        size_t r, c;
+        const float* p = weights_->get_tensor(name, r, c);
+        if (r != 1 && c != 1) {
+            throw std::runtime_error("GraphExecutor: tensor " + name + " is not 1D");
+        }
+        len = (r == 1) ? c : r;
+        return p;
+    }
+
+private:
+    ModelPlan plan_;
+    std::shared_ptr<const WeightProvider> weights_;
+
+    // ---- internal state (reused across forward calls) ----
+    mutable std::vector<float> emb_scratch_;        // [n_tokens, n_embd]
+    mutable std::vector<float> res_scratch_;        // [n_tokens, hc * n_embd] wide residual
+    mutable std::vector<float> mixed_scratch_;      // [n_tokens, n_embd] hc_mix output
+    mutable std::vector<float> inject_scratch_;     // [n_tokens, hc] hc inject weights
+    mutable std::vector<float> sublayer_out_;       // [n_tokens, n_embd] attention/FFN output
+    mutable std::vector<float> ffn_scratch_;        // MoE intermediates
+    mutable std::vector<float> attn_scratch_;       // attention qkv, state, etc.
+    mutable std::vector<float> scratch_hc_;         // hc_mix scratch (hc_dim + low_rank + hc)
+
+    // Per-block helpers.
+    bool run_hc_mix(const float* res, const std::string& prefix,
+                    float* mixed, float* inject, int n_tokens) const;
+    bool run_hc_combine(float* res, const float* block_out, const float* inject,
+                        int n_tokens) const;
+    bool run_recurrent_block(int il, const float* mixed, float* out, int n_tokens) const;
+    bool run_sparse_attention_block(int il, const float* mixed, float* out, int n_tokens) const;
+    bool run_moe_ffn(int il, const float* mixed, float* out, int n_tokens) const;
+    bool run_final_mixer(const float* res, float* logits, int n_tokens) const;
+};
+
+} // namespace neuralix::runtime
