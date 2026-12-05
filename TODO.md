@@ -237,11 +237,13 @@
 - [x] Streaming parser (`src/server/stream_parser.{hpp,cpp}`) — incremental, chunk-boundary-safe (holds partial tags, never consumes a prefix before its terminator); tool calls parsed from the template's `<function=…><parameter=…>` format.
 - [ ] Tool calling parser (grammar-constrained JSON) — grammar-constrained *decoding* deferred to M6/M7 (sampler work); the streaming parse side is done.
 
-### 5.5 CLI Launcher
-- [ ] Model path configuration
-- [ ] VRAM budget tuning
-- [ ] Chunk size configuration
-- [ ] Telemetry display (status bar)
+### 5.5 CLI Launcher ✅ core (commit c72501a)
+- [x] `neuralix-serve` (`tools/neuralix_serve.cpp`) — RealBackend wires GGUFWeightProvider (mmap + LRU dequant cache) + build_plan + Generator + BpeTokenizer behind GenerationBackend; model path arg, `--port/--host/--cache-gb/--verbose`, clean SIGINT/SIGTERM shutdown
+- [x] Boot verified on the real 33 GB model: plan `RRRF x9 + RRRFF` (41 blocks), vocab 248,320 (eos=248046), `/health` + `/v1/models` serving 200s
+- [ ] VRAM budget tuning — deferred to M6 (GPU work; host-RAM cache sizing is `--cache-gb` for now)
+- [ ] Chunk size configuration — deferred to M6 (chunked prefill)
+- [ ] Telemetry display (status bar) — `/metrics` exists; terminal status bar is polish
+- [ ] First real chat completion — in flight (CPU stateless executor: slow first token, KV cache is M6)
 
 **Acceptance Criteria**:
 - HTTP server handles concurrent requests
@@ -317,8 +319,8 @@
 ## Progress Tracker
 
 **Current Milestone**: M5 (Serving)  
-**Status**: M1-M4 CPU-verified ✅, M5 in progress (5.1-5.2 server pending) 🟡  
-**Last Updated**: 2026-12-05
+**Status**: M1-M4 CPU-verified ✅, M5 serving layer complete (5.0-5.5) 🟡 first real completion in flight  
+**Last Updated**: 2026-12-06
 
 | Milestone | Status | Tests Passing | Notes |
 |-----------|--------|---------------|-------|
@@ -326,7 +328,7 @@
 | M2: Memory Tier | 🟡 Core Complete | 4/4 suites | Allocators + expert cache + engram streamer verified (incl. real-table e2e); DMA/CPU-pool deferred to M3 |
 | M3: Core Kernels | 🟡 CPU refs complete | 10/10 suites | Dequant bit-exact vs llama.cpp (9/9); MoE router + norms + DeltaNet + IMROPE RoPE + FSA/lightning-indexer verified (transcribed from llama.cpp ops.cpp/qwen4exp.cpp); HIP GPU ports pending (M6 gate) |
 | M4: Runtime | 🟡 4.1 CPU verified | 14/14 suites | model_plan + hc_cpu + graph executor + REAL-weight 41-block forward verified; FSA-in-executor + 4.2-4.5 at M6 gate |
-| M5: Serving | 🟡 In Progress | 5/5 core | 5.0 decode core (sampler+generator) + 5.3 tokenizer + 5.4 chat template & streaming parser done (golden/unit-verified); 5.1-5.2 HTTP/SSE server pending |
+| M5: Serving | ✅ Layer complete | 23/23 suites | 5.0 decode core + 5.1 HTTP/SSE server + 5.2 OpenAI API + 5.3 tokenizer + 5.4 chat template + 5.5 neuralix-serve (real-model boot verified); first real completion in flight (CPU, O(n^2) — M6 KV cache) |
 | M6: Integration | ⚪ Not Started | 0/4 | Requires GPU unlock |
 
 ---
