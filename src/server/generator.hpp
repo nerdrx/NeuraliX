@@ -1,0 +1,79 @@
+#pragma once
+
+#include "runtime/graph_executor.hpp"
+#include "server/sampler.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <vector>
+
+namespace neuralix::server {
+
+// Autoregressive text generation on top of the CPU GraphExecutor.
+//
+// STATE MODEL (important): the executor is currently stateless — every
+// forward() recomputes the whole sequence (DeltaNet state is re-zeroed per
+// call, no KV cache). generate() therefore re-runs the full prefix each
+// step: correct, deterministic, O(n^2). Incremental decode with persistent
+// KV/recurrent state lands with the M6 GPU work; this loop's control flow
+// (stop conditions, sampling, streaming callback) is what carries over.
+struct GenerationConfig {
+    int max_new_tokens = 64;
+
+    // Generation halts when any of these token ids is sampled.
+    // Typically {vocab.eos_id}. Checked AFTER the token is emitted, so the
+    // stop token itself appears in `generated` (matching OpenAI semantics
+    // where finish_reason=stop and the token is included).
+    std::vector<int32_t> stop_tokens;
+
+    // Sampling knobs. Greedy by default (temperature 0).
+    SamplingParams sampling;
+
+    // Repetition-penalty window: how many recent tokens feed
+    // sampling.repeat_tokens (0 disables even if penalty != 1).
+    int repeat_window = 64;
+};
+
+enum class FinishReason : uint8_t {
+    MaxTokens = 0, // hit max_new_tokens
+    StopToken = 1, // a stop token was sampled
+};
+
+struct GenerationResult {
+    std::vector<int32_t> prompt;     // copy of the input prompt
+    std::vector<int32_t> generated;  // newly generated tokens only
+    std::vector<int32_t> tokens;     // prompt + generated
+    FinishReason finish = FinishReason::MaxTokens;
+    int forward_calls = 0;           // executor invocations (== generated.size()+1 at most)
+};
+
+class Generator {
+public:
+    Generator(const runtime::ModelPlan& plan,
+              std::shared_ptr<const runtime::WeightProvider> weights);
+
+    // Generate from a token-id prompt. `on_token`, if set, is invoked once
+    // per generated token (including a stop token) as it is produced —
+    // the hook the SSE server streams through.
+    //
+    // Determinism: identical (prompt, config) yields identical output;
+    // the sampler RNG is seeded per call from sampling.seed and never
+    // leaks between calls.
+    //
+    // Returns false only on executor failure (bad tokens / missing weights);
+    // stop conditions are normal results, not errors.
+    bool generate(const std::vector<int32_t>& prompt,
+                  const GenerationConfig& cfg,
+                  const std::function<void(int32_t)>& on_token = nullptr,
+                  GenerationResult* result_out = nullptr) const;
+
+    const runtime::ModelPlan& plan() const { return plan_; }
+
+private:
+    runtime::ModelPlan plan_;
+    std::shared_ptr<const runtime::WeightProvider> weights_;
+    mutable runtime::GraphExecutor exec_;
+};
+
+} // namespace neuralix::server
