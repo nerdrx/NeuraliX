@@ -179,8 +179,8 @@ static void test_sse_streaming() {
     const int cfd = connect_client(f.port);
     CHECK(cfd >= 0);
     CHECK(send_all(cfd, "GET /events HTTP/1.1\r\nHost: x\r\n\r\n"));
-    // Wait for the terminal chunk (0-length) — full stream captured.
-    const std::string resp = read_until(cfd, "0\r\n\r\n");
+    // Wait for the final event payload (unambiguous terminator).
+    const std::string resp = read_until(cfd, "{\"done\":true}");
     CHECK(resp.find("text/event-stream") != std::string::npos);
     CHECK(resp.find("transfer-encoding: chunked") != std::string::npos);
     CHECK(resp.find("data: token-1\n\n") != std::string::npos);

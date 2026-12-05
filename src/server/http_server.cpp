@@ -42,12 +42,17 @@ bool SseStream::write_all(const std::string& data) {
 
 bool SseStream::start() {
     if (open_) return true;
-    HttpResponse res;
-    res.status = 200;
-    res.headers = sse_headers();
-    res.set("transfer-encoding", "chunked");
-    res.set("connection", "keep-alive");
-    open_ = write_all(serialize_response(res, true));
+    // NOTE: built by hand — serialize_response() always emits Content-Length,
+    // which is invalid alongside Transfer-Encoding: chunked (and made test
+    // terminators ambiguous). Chunked SSE responses must NOT carry it.
+    std::string head = "HTTP/1.1 200 OK\r\n";
+    for (const auto& [k, v] : sse_headers()) {
+        head += k + ": " + v + "\r\n";
+    }
+    head += "transfer-encoding: chunked\r\n";
+    head += "connection: keep-alive\r\n";
+    head += "\r\n";
+    open_ = write_all(head);
     return open_;
 }
 
