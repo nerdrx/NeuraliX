@@ -202,6 +202,11 @@
 **Deliverable**: Production-ready API server  
 **ETA**: 2 sessions
 
+### 5.0 Decode Core ✅ (sampler + generation loop)
+- [x] Sampler (`src/server/sampler.{hpp,cpp}`, commit 80ae346) — greedy / temperature / top-k / top-p / min-p / repetition-penalty; caller-owned RNG for reproducibility; 8 unit tests incl. determinism + filter-respect
+- [x] Generation loop (`src/server/generator.{hpp,cpp}`, commit 928482a) — wires tokenizer-side token ids → executor forward → sampler → stop conditions (EOS/max, OpenAI semantics) + streaming `on_token` hook (SSE server's future source); full-prefix recompute per step (executor stateless; KV cache is M6); 5 unit tests on tiny synthetic model
+- [ ] EOS/BOS injection at the API layer — stop_tokens plumbing exists; chat-endpoint wiring lands with 5.2
+
 ### 5.1 HTTP/SSE Server
 - [ ] `epoll`-based event loop
 - [ ] HTTP/1.1 parsing (request line, headers, body)
@@ -317,7 +322,7 @@
 | M2: Memory Tier | 🟡 Core Complete | 4/4 suites | Allocators + expert cache + engram streamer verified (incl. real-table e2e); DMA/CPU-pool deferred to M3 |
 | M3: Core Kernels | 🟡 CPU refs complete | 10/10 suites | Dequant bit-exact vs llama.cpp (9/9); MoE router + norms + DeltaNet + IMROPE RoPE + FSA/lightning-indexer verified (transcribed from llama.cpp ops.cpp/qwen4exp.cpp); HIP GPU ports pending (M6 gate) |
 | M4: Runtime | 🟡 4.1 CPU verified | 14/14 suites | model_plan + hc_cpu + graph executor + REAL-weight 41-block forward verified; FSA-in-executor + 4.2-4.5 at M6 gate |
-| M5: Serving | 🟡 In Progress | 3/5 | 5.3 tokenizer + 5.4 chat template & streaming parser done (both golden-verified byte-exact) |
+| M5: Serving | 🟡 In Progress | 5/5 core | 5.0 decode core (sampler+generator) + 5.3 tokenizer + 5.4 chat template & streaming parser done (golden/unit-verified); 5.1-5.2 HTTP/SSE server pending |
 | M6: Integration | ⚪ Not Started | 0/4 | Requires GPU unlock |
 
 ---
