@@ -133,6 +133,12 @@ private:
                 gen_tensor(pfx + ".attn_q.weight");
                 gen_tensor(pfx + ".attn_k.weight");
                 gen_tensor(pfx + ".attn_v.weight");
+                gen_tensor(pfx + ".attn_q_norm.weight");
+                gen_tensor(pfx + ".attn_k_norm.weight");
+                gen_tensor(pfx + ".indexer.q_proj.weight");
+                gen_tensor(pfx + ".indexer.k_proj.weight");
+                gen_tensor(pfx + ".indexer.q_norm.weight");
+                gen_tensor(pfx + ".indexer.k_norm.weight");
                 gen_tensor(pfx + ".attn_output.weight");
             }
         }
@@ -184,12 +190,22 @@ private:
             r = (size_t)b->expert_ffn * plan_.n_embd;
             c = (size_t)b->n_experts;
         }
-        // Attention block tensors.
+        // Attention block tensors (native [in, out] orientation).
         if (name.find("attn_q.weight") != std::string::npos) {
             r = plan_.n_embd; c = 2 * plan_.head_dim * plan_.n_head_q;
         } else if (name.find("attn_k.weight") != std::string::npos ||
                    name.find("attn_v.weight") != std::string::npos) {
             r = plan_.n_embd; c = plan_.head_dim * plan_.n_head_kv;
+        } else if (name.find("attn_q_norm.weight") != std::string::npos ||
+                   name.find("attn_k_norm.weight") != std::string::npos) {
+            r = 1; c = plan_.head_dim;
+        } else if (name.find("indexer.q_proj.weight") != std::string::npos) {
+            r = plan_.n_embd; c = plan_.idx_dim * plan_.n_idx_head;
+        } else if (name.find("indexer.k_proj.weight") != std::string::npos) {
+            r = plan_.n_embd; c = plan_.idx_dim;
+        } else if (name.find("indexer.q_norm.weight") != std::string::npos ||
+                   name.find("indexer.k_norm.weight") != std::string::npos) {
+            r = 1; c = plan_.idx_dim;
         } else if (name.find("attn_output.weight") != std::string::npos) {
             r = plan_.n_head_q * plan_.head_dim; c = plan_.n_embd;
         }

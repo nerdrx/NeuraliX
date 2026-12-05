@@ -4,6 +4,8 @@
 #include "kernels/moe/moe_router.hpp"
 #include "kernels/norm/norm_activations.hpp"
 #include "kernels/attention/deltanet_cpu.hpp"
+#include "kernels/attention/fsa_cpu.hpp"
+#include "kernels/attention/rope_cpu.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -252,108 +254,200 @@ bool GraphExecutor::run_recurrent_block(int il, const float* mixed, float* out, 
 }
 
 bool GraphExecutor::run_sparse_attention_block(int il, const float* mixed, float* out, int n_tokens) const {
-    // Sparse attention block: QSA with lightning indexer (qwen4exp.cpp build_layer_attn, lines 800-998).
-    // For this CPU reference, we implement a simplified version:
-    //   attn_q, attn_k, attn_v -> RoPE -> flash-sparse-attention -> attn_output.
-    // (Full QSA k-pool + indexer selection is complex; we do dense attention as a placeholder.)
+    // Sparse attention block — faithful CPU transcription of qwen4exp.cpp
+    // build_layer_attn (lines 1021-1100) + build_qsa_sel + build_attn_qsa,
+    // composed from the M3.4 kernel library (fsa_cpu, rope_cpu):
+    //
+    //   Qcur_full = wq·x                       [(2*head_dim)*n_head_q, per-head (q|gate) interleaved]
+    //   Q = RMSNorm(q half, attn_q_norm) -> IMROPE     K = RMSNorm(wk·x, attn_k_norm) -> IMROPE
+    //   V = wv·x                                (no norm, no rope on v)
+    //   sel = QSA mask from the lightning indexer   (0 keep / -inf drop)
+    //   attn = masked GQA flash attention over sel  (kq_scale = 1/sqrt(head_dim))
+    //   out = attn * sigmoid(gate) -> wo·out
+    //
+    // Prefill simplification (documented): the runtime k-pool cache is M6
+    // state, so for a self-contained forward we treat each token as its own
+    // pool cell — k_raw IS the pooled key (pool of one), normed with
+    // indexer.k_norm and IMROPE-rotated at its own position, exactly the
+    // pool_indexer_key/rope pipeline build_qsa_sel applies to pooled keys.
+    // With n_pool == n_tokens this is causally exact: a token's cell holds
+    // only its own key, so top-k selection is a no-op and the kept mask is
+    // the causal mask. Decode (incremental k-pool) lands with the M6 KV
+    // cache; the kernel path (qsa_select_topk + incremental pools) is ready.
     const std::string prefix = "blk." + std::to_string(il);
     const int n_embd = plan_.n_embd;
     const int head_dim = plan_.head_dim;
     const int n_head_q = plan_.n_head_q;
     const int n_head_kv = plan_.n_head_kv;
+    const int idx_dim = plan_.idx_dim;
+    const int n_idx_head = plan_.n_idx_head;
 
-    // attn_q: [n_embd, 2 * head_dim * n_head_q] (q + gate fused).
-    size_t w_q_r, w_q_c; const float* w_q = fetch_matrix(*weights_, prefix + ".attn_q.weight", w_q_r, w_q_c);
+    // ---- projections ----
+    // attn_q: [n_embd, 2*head_dim*n_head_q], per-head interleaved (q|gate).
+    size_t w_q_r, w_q_c;
+    const float* w_q = fetch_matrix(*weights_, prefix + ".attn_q.weight", w_q_r, w_q_c);
     std::vector<float> q_gate((size_t)n_tokens * 2 * head_dim * n_head_q);
     for (int t = 0; t < n_tokens; ++t) {
         for (int o = 0; o < 2 * head_dim * n_head_q; ++o) {
             float acc = 0.0f;
             for (int i = 0; i < n_embd; ++i) {
-                acc += mixed[t * n_embd + i] * w_q[(size_t)i * 2 * head_dim * n_head_q + o];
+                acc += mixed[t * n_embd + i] * w_q[(size_t)i * (2 * head_dim * n_head_q) + o];
             }
-            q_gate[t * 2 * head_dim * n_head_q + o] = acc;
+            q_gate[(size_t)t * (2 * head_dim * n_head_q) + o] = acc;
         }
     }
 
-    // Split q and gate.
-    std::vector<float> q(n_tokens * head_dim * n_head_q);
-    std::vector<float> gate(n_tokens * head_dim * n_head_q);
+    // De-interleave per-head [q(d) | gate(d)] blocks into planar q / gate.
+    // q layout for kernels: [n_tokens][n_head_q][head_dim]; same for gate.
+    const int per_head = 2 * head_dim;
+    std::vector<float> q((size_t)n_tokens * n_head_q * head_dim);
+    std::vector<float> gate((size_t)n_tokens * n_head_q * head_dim);
     for (int t = 0; t < n_tokens; ++t) {
-        std::memcpy(q.data() + t * head_dim * n_head_q, q_gate.data() + t * 2 * head_dim * n_head_q,
-                    head_dim * n_head_q * sizeof(float));
-        std::memcpy(gate.data() + t * head_dim * n_head_q,
-                    q_gate.data() + t * 2 * head_dim * n_head_q + head_dim * n_head_q,
-                    head_dim * n_head_q * sizeof(float));
+        for (int h = 0; h < n_head_q; ++h) {
+            const float* src_row = q_gate.data() + ((size_t)t * (2 * head_dim * n_head_q)) + h * per_head;
+            std::memcpy(q.data() + ((size_t)t * n_head_q + h) * head_dim, src_row, head_dim * sizeof(float));
+            std::memcpy(gate.data() + ((size_t)t * n_head_q + h) * head_dim,
+                        src_row + head_dim, head_dim * sizeof(float));
+        }
     }
 
-    // attn_k, attn_v: [n_embd, head_dim * n_head_kv].
-    size_t w_k_r, w_k_c; const float* w_k = fetch_matrix(*weights_, prefix + ".attn_k.weight", w_k_r, w_k_c);
-    size_t w_v_r, w_v_c; const float* w_v = fetch_matrix(*weights_, prefix + ".attn_v.weight", w_v_r, w_v_c);
-    std::vector<float> k(n_tokens * head_dim * n_head_kv);
-    std::vector<float> v(n_tokens * head_dim * n_head_kv);
+    // attn_k / attn_v: [n_embd, head_dim*n_head_kv] each.
+    size_t w_k_r, w_k_c;
+    const float* w_k = fetch_matrix(*weights_, prefix + ".attn_k.weight", w_k_r, w_k_c);
+    size_t w_v_r, w_v_c;
+    const float* w_v = fetch_matrix(*weights_, prefix + ".attn_v.weight", w_v_r, w_v_c);
+    std::vector<float> k((size_t)n_tokens * n_head_kv * head_dim);
+    std::vector<float> v((size_t)n_tokens * n_head_kv * head_dim);
     for (int t = 0; t < n_tokens; ++t) {
         for (int o = 0; o < head_dim * n_head_kv; ++o) {
             float acc_k = 0.0f, acc_v = 0.0f;
             for (int i = 0; i < n_embd; ++i) {
-                acc_k += mixed[t * n_embd + i] * w_k[(size_t)i * head_dim * n_head_kv + o];
-                acc_v += mixed[t * n_embd + i] * w_v[(size_t)i * head_dim * n_head_kv + o];
+                acc_k += mixed[t * n_embd + i] * w_k[(size_t)i * (head_dim * n_head_kv) + o];
+                acc_v += mixed[t * n_embd + i] * w_v[(size_t)i * (head_dim * n_head_kv) + o];
             }
-            k[t * head_dim * n_head_kv + o] = acc_k;
-            v[t * head_dim * n_head_kv + o] = acc_v;
+            k[(size_t)t * (head_dim * n_head_kv) + o] = acc_k;
+            v[(size_t)t * (head_dim * n_head_kv) + o] = acc_v;
         }
     }
 
-    // Dense attention (simplified, no RoPE, no k-pool):
-    //   for each query head, attend to all keys (GQA: q_head -> kv_head = q_head % n_head_kv).
-    std::vector<float> attn_out(n_tokens * head_dim * n_head_q);
-    for (int hq = 0; hq < n_head_q; ++hq) {
-        const int hkv = hq % n_head_kv;
-        for (int t = 0; t < n_tokens; ++t) {
-            // scores[t'] = dot(q[t, hq], k[t', hkv]) / sqrt(head_dim)
-            std::vector<float> scores(n_tokens);
-            for (int tp = 0; tp < n_tokens; ++tp) {
-                float dot = 0.0f;
-                for (int i = 0; i < head_dim; ++i) {
-                    dot += q[t * head_dim * n_head_q + hq * head_dim + i] *
-                           k[tp * head_dim * n_head_kv + hkv * head_dim + i];
-                }
-                scores[tp] = dot / std::sqrt((float)head_dim);
-            }
-            // softmax
-            const float max_s = *std::max_element(scores.begin(), scores.end());
-            float sum_exp = 0.0f;
-            for (auto& s : scores) {
-                s = std::exp(s - max_s);
-                sum_exp += s;
-            }
-            for (auto& s : scores) s /= sum_exp;
-
-            // weighted sum of v
-            for (int i = 0; i < head_dim; ++i) {
-                float acc = 0.0f;
-                for (int tp = 0; tp < n_tokens; ++tp) {
-                    acc += scores[tp] * v[tp * head_dim * n_head_kv + hkv * head_dim + i];
-                }
-                attn_out[t * head_dim * n_head_q + hq * head_dim + i] = acc;
-            }
+    // ---- q/k RMSNorm (per head, shared weight [head_dim]) ----
+    size_t w_qn_r, w_qn_c;
+    const float* w_q_norm = fetch_matrix(*weights_, prefix + ".attn_q_norm.weight", w_qn_r, w_qn_c);
+    size_t w_kn_r, w_kn_c;
+    const float* w_k_norm = fetch_matrix(*weights_, prefix + ".attn_k_norm.weight", w_kn_r, w_kn_c);
+    for (int t = 0; t < n_tokens; ++t) {
+        for (int h = 0; h < n_head_q; ++h) {
+            kernels::rms_norm(q.data() + ((size_t)t * n_head_q + h) * head_dim,
+                              w_q_norm, plan_.rms_eps, head_dim);
+        }
+        for (int h = 0; h < n_head_kv; ++h) {
+            kernels::rms_norm(k.data() + ((size_t)t * n_head_kv + h) * head_dim,
+                              w_k_norm, plan_.rms_eps, head_dim);
         }
     }
 
-    // Gate the attention output.
-    for (size_t i = 0; i < attn_out.size(); ++i) {
-        attn_out[i] *= 1.0f / (1.0f + std::exp(-gate[i]));
+    // ---- IMROPE on q/k (first n_dims channels; kernel handles copy-through) ----
+    kernels::RoPEConfig rope;  // model-verified defaults: n_dims=64,
+                               // sections {11,11,10,0}, freq_base 1e7
+    kernels::rope_apply_prefill(rope, q.data(), n_tokens, n_head_q, head_dim, 0);
+    kernels::rope_apply_prefill(rope, k.data(), n_tokens, n_head_kv, head_dim, 0);
+
+    // ---- lightning indexer ----
+    // index_q_proj: [n_embd, idx_dim*n_idx_head]; index_k_proj: [n_embd, idx_dim].
+    size_t w_iq_r, w_iq_c;
+    const float* w_iq = fetch_matrix(*weights_, prefix + ".indexer.q_proj.weight", w_iq_r, w_iq_c);
+    size_t w_ik_r, w_ik_c;
+    const float* w_ik = fetch_matrix(*weights_, prefix + ".indexer.k_proj.weight", w_ik_r, w_ik_c);
+    std::vector<float> q_idx((size_t)n_tokens * n_idx_head * idx_dim);
+    std::vector<float> k_raw((size_t)n_tokens * idx_dim);
+    for (int t = 0; t < n_tokens; ++t) {
+        for (int o = 0; o < idx_dim * n_idx_head; ++o) {
+            float acc = 0.0f;
+            for (int i = 0; i < n_embd; ++i) {
+                acc += mixed[t * n_embd + i] * w_iq[(size_t)i * (idx_dim * n_idx_head) + o];
+            }
+            q_idx[(size_t)t * (idx_dim * n_idx_head) + o] = acc;
+        }
+        for (int o = 0; o < idx_dim; ++o) {
+            float acc = 0.0f;
+            for (int i = 0; i < n_embd; ++i) {
+                acc += mixed[t * n_embd + i] * w_ik[(size_t)i * idx_dim + o];
+            }
+            k_raw[(size_t)t * idx_dim + o] = acc;
+        }
     }
 
-    // attn_output: [n_head_q * head_dim, n_embd].
-    size_t w_attn_out_r, w_attn_out_c; const float* w_attn_out = fetch_matrix(*weights_, prefix + ".attn_output.weight", w_attn_out_r, w_attn_out_c);
+    // Indexer q: RMSNorm per head + IMROPE. Pooled keys: mean-of-1 (identity),
+    // RMSNorm(indexer.k_norm) + IMROPE at the cell position.
+    size_t w_iqn_r, w_iqn_c;
+    const float* w_iq_norm = fetch_matrix(*weights_, prefix + ".indexer.q_norm.weight", w_iqn_r, w_iqn_c);
+    size_t w_ikn_r, w_ikn_c;
+    const float* w_ik_norm = fetch_matrix(*weights_, prefix + ".indexer.k_norm.weight", w_ikn_r, w_ikn_c);
+    std::vector<float> k_pool(k_raw);  // pool-of-one: raw key IS the pooled key
+    for (int t = 0; t < n_tokens; ++t) {
+        for (int h = 0; h < n_idx_head; ++h) {
+            kernels::rms_norm(q_idx.data() + ((size_t)t * n_idx_head + h) * idx_dim,
+                              w_iq_norm, plan_.rms_eps, idx_dim);
+        }
+        // pool_indexer_key with kpool=1: mean + RMS norm (weight [idx_dim]).
+        kernels::pool_indexer_key(k_raw.data() + (size_t)t * idx_dim, w_ik_norm,
+                                  plan_.rms_eps, idx_dim, 1,
+                                  k_pool.data() + (size_t)t * idx_dim);
+    }
+    kernels::rope_apply_prefill(rope, q_idx.data(), n_tokens, n_idx_head, idx_dim, 0);
+    kernels::rope_apply_prefill(rope, k_pool.data(), n_tokens, 1, idx_dim, 0);
+
+    // Scores + QSA selection. Uniform head weights 1/sqrt(idx_dim) (the
+    // graph fills exactly that), no pool visibility mask (all cells visible).
+    const float w_scale = 1.0f / std::sqrt((float)idx_dim);
+    std::vector<float> idx_w((size_t)n_tokens * n_idx_head, w_scale);
+    std::vector<float> pool_mask((size_t)n_tokens * n_tokens, 0.0f);
+    std::vector<float> idx_scores((size_t)n_tokens * n_tokens);  // [n_tokens][n_pool=n_tokens]
+    kernels::lightning_indexer_scores(q_idx.data(), k_pool.data(), idx_w.data(),
+                                      pool_mask.data(), n_tokens, n_idx_head, idx_dim,
+                                      n_tokens, idx_scores.data());
+
+    // Causal mask for the self-contained prefill: token t may attend to
+    // cells <= t (with pool-of-one cells, top-k selection is a no-op).
+    std::vector<float> attn_mask((size_t)n_tokens * n_tokens, 0.0f);
+    for (int t = 0; t < n_tokens; ++t) {
+        for (int c = 0; c < n_tokens; ++c) {
+            attn_mask[(size_t)t * n_tokens + c] = (c <= t) ? 0.0f : -INFINITY;
+        }
+    }
+
+    // ---- masked GQA attention ----
+    kernels::FSAConfig fsa;
+    fsa.n_head_q = n_head_q;
+    fsa.n_head_kv = n_head_kv;
+    fsa.head_dim = head_dim;
+    fsa.idx_dim = idx_dim;
+    fsa.n_idx_head = n_idx_head;
+    fsa.idx_top_k = plan_.idx_top_k;
+    fsa.kpool = plan_.kpool;
+    fsa.kq_scale = 1.0f / std::sqrt((float)head_dim);
+    std::vector<float> attn_out((size_t)n_tokens * n_head_q * head_dim);
+    if (!kernels::gqa_sparse_attention(q.data(), k.data(), v.data(),
+                                       attn_mask.data(), attn_out.data(),
+                                       n_tokens, n_tokens, fsa)) {
+        return false;
+    }
+
+    // Output gate: attn * sigmoid(gate), then wo projection.
+    kernels::attention_gate(attn_out.data(), gate.data(),
+                            (int)(attn_out.size()));
+
+    // attn_output: [n_head_q*head_dim, n_embd].
+    size_t w_ao_r, w_ao_c;
+    const float* w_attn_out = fetch_matrix(*weights_, prefix + ".attn_output.weight", w_ao_r, w_ao_c);
     for (int t = 0; t < n_tokens; ++t) {
         for (int o = 0; o < n_embd; ++o) {
             float acc = 0.0f;
             for (int i = 0; i < n_head_q * head_dim; ++i) {
-                acc += attn_out[t * n_head_q * head_dim + i] *
+                acc += attn_out[(size_t)t * (n_head_q * head_dim) + i] *
                        w_attn_out[(size_t)i * n_embd + o];
             }
-            out[t * n_embd + o] = acc;
+            out[(size_t)t * n_embd + o] = acc;
         }
     }
 
