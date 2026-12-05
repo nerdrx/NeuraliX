@@ -162,7 +162,7 @@
 - [x] Hyper-connections CPU reference (`src/runtime/hc_cpu.*`): hc_init/hc_mix/hc_combine/hc_stream_mean grouped-RMSNorm, hand-computed golden tests + double-precision cross-check
 - [x] WeightProvider interface (`src/runtime/graph_executor.*`): abstract tensor retrieval; SyntheticWeightProvider for tests (pre-generated in deterministic order — lazy generation broke determinism, see commit)
 - [x] CPU-simulated execution verified: forward pass on synthetic FP32 tensors, 2-block topology (1R+1F), determinism check (same input → bitwise-same logits)
-- [ ] Real-weight path (GGUF dequant → executor) — needs 33 GB host RAM budget review; deferred
+- [x] Real-weight path (GGUF dequant → executor): `src/runtime/gguf_weight_provider.*` — mmap + LRU dequant cache; full 41-block forward verified on real weights (`tests/test_real_forward`, env-gated, ~90s CPU cold). Found + fixed: ssm_norm is ONE shared [ssm_state] RMSNorm, not per-head
 - [ ] FSA sparse-attention path in executor (currently dense fallback placeholder in CPU mock)
 - [ ] Topological sort / dependency tracking — moot for this fixed topology (sequential graph); revisit if graph becomes data-dependent
 
@@ -315,7 +315,7 @@
 | M1: Foundation | ✅ Complete | 3/3 suites (17 tests) | GGUF parser + validator verified on real 33 GB model, 912/912 tensors |
 | M2: Memory Tier | 🟡 Core Complete | 4/4 suites | Allocators + expert cache + engram streamer verified (incl. real-table e2e); DMA/CPU-pool deferred to M3 |
 | M3: Core Kernels | 🟡 CPU refs complete | 10/10 suites | Dequant bit-exact vs llama.cpp (9/9); MoE router + norms + DeltaNet + IMROPE RoPE + FSA/lightning-indexer verified (transcribed from llama.cpp ops.cpp/qwen4exp.cpp); HIP GPU ports pending (M6 gate) |
-| M4: Runtime | 🟡 4.1 CPU mock | 13/13 suites | model_plan + hc_cpu + graph executor verified (synthetic FP32, determinism); real-weight + HIP paths at M6 gate |
+| M4: Runtime | 🟡 4.1 CPU verified | 14/14 suites | model_plan + hc_cpu + graph executor + REAL-weight 41-block forward verified; FSA-in-executor + 4.2-4.5 at M6 gate |
 | M5: Serving | ⚪ Not Started | 0/5 | Vocab 248,320 |
 | M6: Integration | ⚪ Not Started | 0/4 | Requires GPU unlock |
 
