@@ -122,23 +122,26 @@
 - [ ] `rocwmma` integration for matrix operations
 - [ ] Register pressure analysis (zero VGPR spilling)
 
-### 3.3 MoE Router & Dispatch
-- [ ] Router softmax kernel
-- [ ] Top-8 selection (fused with softmax)
-- [ ] Token permutation kernel
-- [ ] Weighted expert reduction kernel
-- [ ] HIP Graph capture for decode step
+### 3.3 MoE Router & Dispatch ✅ (CPU semantics locked; HIP port at M6)
+- [x] Router softmax (max-subtraction, numerically stable) — `src/kernels/moe/moe_router.*`
+- [x] Top-8 selection with deterministic tie-breaking (lower index wins) + weight renormalization
+- [x] Token permutation: counting-sort dispatch plan (expert_offsets / permuted_token / permuted_slot), O(T·K+E)
+- [x] Weighted expert reduction (scatter-add with router weights)
+- [x] Cross-checked vs naive brute-force top-k (50 random tokens, exact index + weight match)
+- [x] Real-model check: blk.N.ffn_gate_inp.weight F32 [2048,256] → softmax → top-8 sane distribution
+- [ ] HIP Graph capture for decode step — deferred to M4/M6 (needs runtime)
+
+### 3.5 Normalization & Activation ✅ (CPU reference)
+- [x] RMSNorm (double accumulation for cross-compiler determinism, eps after mean)
+- [x] SiLU overflow-safe both signs; GELU tanh-approx (sqrt(2/pi) literal — std::sqrt not constexpr until C++23)
+- [x] Hand-computed reference tests incl. unit-norm property and ±100 overflow guards
+- [ ] Fused-into-FFN variants land with the HIP FFN kernel
 
 ### 3.4 Attention Kernels
 - [ ] Gated DeltaNet state update kernel
 - [ ] Flash-Sparse-Attention kernel (block-sparse)
 - [ ] Quantized KV cache (FP8/Q8_0)
 - [ ] RoPE kernel (dim 64, fused into attention)
-
-### 3.5 Normalization & Activation
-- [ ] RMSNorm kernel
-- [ ] LayerNorm kernel
-- [ ] SiLU/GELU activation (fused into FFN)
 
 **Acceptance Criteria**:
 - [x] All kernels compile with `-Werror` (CPU references; HIP deferred)
@@ -307,7 +310,7 @@
 |-----------|--------|---------------|-------|
 | M1: Foundation | ✅ Complete | 3/3 suites (17 tests) | GGUF parser + validator verified on real 33 GB model, 912/912 tensors |
 | M2: Memory Tier | 🟡 Core Complete | 4/4 suites | Allocators + expert cache + engram streamer verified (incl. real-table e2e); DMA/CPU-pool deferred to M3 |
-| M3: Core Kernels | 🟡 Dequant Done | 5/5 suites | CPU dequant BIT-EXACT vs llama.cpp ggml on real model (9/9 types); HIP kernels + MoE dispatch + attention pending |
+| M3: Core Kernels | 🟡 Dequant+MoE+Norm Done | 7/7 suites | CPU dequant BIT-EXACT vs llama.cpp (9/9 types); MoE router/dispatch + RMSNorm/SiLU/GELU verified; HIP kernels + attention pending |
 | M4: Runtime | ⚪ Not Started | 0/5 | 41 blocks; recurrent pattern RRRF×9+RR |
 | M5: Serving | ⚪ Not Started | 0/5 | Vocab 248,320 |
 | M6: Integration | ⚪ Not Started | 0/4 | Requires GPU unlock |
