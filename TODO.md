@@ -163,7 +163,7 @@
 - [x] WeightProvider interface (`src/runtime/graph_executor.*`): abstract tensor retrieval; SyntheticWeightProvider for tests (pre-generated in deterministic order — lazy generation broke determinism, see commit)
 - [x] CPU-simulated execution verified: forward pass on synthetic FP32 tensors, 2-block topology (1R+1F), determinism check (same input → bitwise-same logits)
 - [x] Real-weight path (GGUF dequant → executor): `src/runtime/gguf_weight_provider.*` — mmap + LRU dequant cache; full 41-block forward verified on real weights (`tests/test_real_forward`, env-gated, ~90s CPU cold). Found + fixed: ssm_norm is ONE shared [ssm_state] RMSNorm, not per-head
-- [ ] FSA sparse-attention path in executor (currently dense fallback placeholder in CPU mock)
+- [x] FSA sparse-attention path in executor: faithful `build_layer_attn` + `build_qsa_sel` transcription (fused q|gate de-interleave, q/k+indexer RMSNorm, IMROPE, lightning-indexer scoring, masked GQA attention, sigmoid output gate). Prefill = pool-of-one cells + causal mask (causally exact); incremental k-pool decode at M6
 - [ ] Topological sort / dependency tracking — moot for this fixed topology (sequential graph); revisit if graph becomes data-dependent
 
 ### 4.2 HIP Graph Capture
