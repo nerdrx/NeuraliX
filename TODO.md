@@ -207,19 +207,23 @@
 - [x] Generation loop (`src/server/generator.{hpp,cpp}`, commit 928482a) — wires tokenizer-side token ids → executor forward → sampler → stop conditions (EOS/max, OpenAI semantics) + streaming `on_token` hook (SSE server's future source); full-prefix recompute per step (executor stateless; KV cache is M6); 5 unit tests on tiny synthetic model
 - [ ] EOS/BOS injection at the API layer — stop_tokens plumbing exists; chat-endpoint wiring lands with 5.2
 
-### 5.1 HTTP/SSE Server
-- [ ] `epoll`-based event loop
-- [ ] HTTP/1.1 parsing (request line, headers, body)
-- [ ] SSE streaming for token-by-token output
-- [ ] Connection pooling (keep-alive)
-- [ ] Optional `io_uring` backend (Linux 5.10+)
+### 5.1 HTTP/SSE Server ✅ (commits cd2d07f, fb24c4c)
+- [x] `epoll`-based event loop — single-thread, level-triggered, self-pipe stop, SIGPIPE-ignored (`src/server/http_server.{hpp,cpp}`)
+- [x] HTTP/1.1 parsing — incremental segment-safe parser (`src/server/http.{hpp,cpp}`); strict rejection of obs-fold/chunked-request/bad-version; keep-alive connection reuse
+- [x] SSE streaming — `SseStream` writes chunked `text/event-stream` directly; **no Content-Length on chunked responses** (gotcha fixed)
+- [x] Connection pooling (keep-alive) — verified by 3-request single-connection test
+- [ ] Optional `io_uring` backend (Linux 5.10+) — deferred; epoll path is proven
+- Tests: 7 protocol unit tests (byte-by-byte + all-split-points feed) + 5 socket-level integration tests
 
-### 5.2 API Endpoints
-- [ ] `POST /v1/chat/completions` (OpenAI-compatible)
-- [ ] `POST /v1/completions` (text completion)
-- [ ] `POST /v1/messages` (Anthropic-compatible)
-- [ ] `GET /v1/models` (model metadata)
-- [ ] `GET /metrics` (telemetry: cache hit rate, tok/s, PCIe bandwidth)
+### 5.2 API Endpoints ✅ core (commits 467a0c5, c1b521b)
+- [x] `POST /v1/chat/completions` — buffered JSON + SSE stream (`stream:true`); chat template → BPE encode → Generator → StreamParser → delta chunks → `[DONE]`; usage counters; strict 400s
+- [x] `POST /v1/completions` — raw text completion
+- [x] `GET /v1/models` — model metadata
+- [x] `GET /metrics` — requests/tokens/sse counters + uptime (cache-hit-rate + tok/s land with the real backend)
+- [x] Minimal JSON module (`src/server/json.{hpp,cpp}`) — strict parser (rejects leading zeros etc.), round-trip stable, 6 test groups
+- [x] `GenerationBackend` interface — API layer fully tested against a fake backend over real sockets (6 integration tests)
+- [ ] `POST /v1/messages` (Anthropic-compatible) — deferred
+- [ ] Real backend wiring (BpeTokenizer + GGUF loader + ModelExecutor) — the `neuralix-serve` tool; API layer is done and proven, this connects the 33 GB model
 
 ### 5.3 BPE Tokenizer ✅ (commit f0628a4)
 - [x] Load Qwen4 vocab (248,320 tokens) — GGUF metadata walker (`src/server/tokenizer.cpp`), no mmap, streams the 33 GB file
