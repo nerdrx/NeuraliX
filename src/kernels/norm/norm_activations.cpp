@@ -15,6 +15,13 @@ bool rms_norm(float* x, const float* weight, float eps, size_t len) {
     }
     const float rms = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(len)) + eps);
     const float inv = 1.0f / rms;
+    if (weight == nullptr) {
+        // ggml_rms_norm semantics: pure normalization, gamma applied by caller
+        for (size_t i = 0; i < len; ++i) {
+            x[i] = x[i] * inv;
+        }
+        return true;
+    }
     for (size_t i = 0; i < len; ++i) {
         x[i] = x[i] * inv * weight[i];
     }

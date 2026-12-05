@@ -43,6 +43,14 @@ void test_rms_norm() {
     CHECK(std::abs(std::sqrt(ms / 256.0) - 1.0) < 1e-5);
     
     CHECK(!rms_norm(x4.data(), w4.data(), 0.0f, 0));
+    
+    // Null weight = pure normalization (ggml_rms_norm semantics; used by
+    // hc_grouped_rms_norm which applies gamma separately)
+    std::vector<float> x5 = {1, 2, 3, 4};
+    CHECK(rms_norm(x5.data(), nullptr, 0.0f, 4));
+    for (int i = 0; i < 4; ++i) {
+        CHECK(std::abs(x5[i] - (i + 1) / rms) < 1e-5f);
+    }
     std::cout << "PASSED\n";
 }
 
