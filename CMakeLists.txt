@@ -61,6 +61,11 @@ foreach(test_source ${TEST_SOURCES})
     target_link_libraries(${test_name} PRIVATE neuralix_core)
     target_include_directories(${test_name} PRIVATE ${CMAKE_SOURCE_DIR}/src)
     add_test(NAME ${test_name} COMMAND ${test_name})
+    # Real-weight tests dequantize GBs on CPU — they need a longer timeout
+    # than the ctest default.
+    if(${test_name} MATCHES "real_forward|gguf_integration")
+        set_tests_properties(${test_name} PROPERTIES TIMEOUT 900)
+    endif()
 endforeach()
 
 # Tools

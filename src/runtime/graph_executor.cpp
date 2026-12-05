@@ -10,6 +10,7 @@
 #include <map>
 #include <numeric>
 #include <random>
+#include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -37,7 +38,7 @@ bool GraphExecutor::embed(const int32_t* tokens, int n_tokens, float* emb) const
 
     size_t rows, cols;
     const float* embd = weights_->get_tensor("token_embd.weight", rows, cols);
-    // GGUF layout: [n_embd, vocab] (rows=n_embd, cols=vocab)
+    // Real GGUF layout: token_embd.weight is [n_embd, vocab] (dim0=n_embd).
     if (rows != (size_t)plan_.n_embd || cols != (size_t)plan_.vocab) {
         std::ostringstream e;
         e << "embed: token_embd shape mismatch (got " << rows << "x" << cols
@@ -50,8 +51,8 @@ bool GraphExecutor::embed(const int32_t* tokens, int n_tokens, float* emb) const
         if (tok < 0 || tok >= plan_.vocab) {
             throw std::runtime_error("embed: token out of range");
         }
-        // GGUF layout: token_embd.weight is [n_embd, vocab] row-major, so
-        // token tok's row is the tok-th COLUMN: embd[i * vocab + tok].
+        // GGUF [n_embd, vocab] row-major: token tok's embedding is COLUMN tok:
+        // emb[i] = embd[i * vocab + tok].
         for (int i = 0; i < plan_.n_embd; ++i) {
             emb[(size_t)t * plan_.n_embd + i] = embd[(size_t)i * plan_.vocab + tok];
         }
@@ -227,7 +228,10 @@ bool GraphExecutor::run_recurrent_block(int il, const float* mixed, float* out, 
         float* attn_head = attn_out.data() + t * h_v * s_v;
         for (int h = 0; h < h_v; ++h) {
             float* head = attn_head + h * s_v;
-            kernels::rms_norm(head, w_ssm_norm + h * s_v, plan_.rms_eps, s_v);
+            // ssm_norm.weight is [ssm_state] — ONE shared RMSNorm over the
+            // state dims, used by every head (verified: real tensor is [128],
+            // not [h_v * s_v]). Per-head offsets read out of bounds -> NaN.
+            kernels::rms_norm(head, w_ssm_norm, plan_.rms_eps, s_v);
             for (int i = 0; i < s_v; ++i) {
                 head[i] *= 1.0f / (1.0f + std::exp(-z[(size_t)t * qkvz_stride + (size_t)h * s_v + i]));
             }
@@ -559,6 +563,23 @@ bool GraphExecutor::forward(const int32_t* tokens, int n_tokens, float* logits_o
         if (!run_hc_combine(res_scratch_.data(), sublayer_out_.data(),
                             inject_scratch_.data(), n_tokens)) {
             return false;
+        }
+
+        // TEMP DIAGNOSTICS (NEURALIX_DEBUG_NAN=1): track where NaN first appears.
+        if (std::getenv("NEURALIX_DEBUG_NAN")) {
+            auto scan = [](const float* v, size_t n) {
+                size_t bad = 0; double mx = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    if (!std::isfinite(v[i])) bad++;
+                    else mx = std::max(mx, (double)std::abs(v[i]));
+                }
+                return std::pair<size_t, double>{bad, mx};
+            };
+            auto [sbad, smx] = scan(sublayer_out_.data(), (size_t)n_tokens * plan_.n_embd);
+            auto [rbad, rmx] = scan(res_scratch_.data(), (size_t)n_tokens * plan_.hc * plan_.n_embd);
+            std::cerr << "[diag] blk=" << il << " kind=" << (int)b->kind
+                      << " sub_nan=" << sbad << " sub_max=" << smx
+                      << " res_nan=" << rbad << " res_max=" << rmx << std::endl;
         }
 
         // FFN (MoE + shared expert).

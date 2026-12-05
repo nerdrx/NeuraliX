@@ -207,9 +207,11 @@ private:
         }
         // Per-head 1-D tensors.
         else if (name.find("ssm_a") != std::string::npos ||
-                 name.find("ssm_dt.bias") != std::string::npos ||
-                 name.find("ssm_norm.weight") != std::string::npos) {
-            r = 1; c = plan_.ssm_inner / plan_.ssm_state;
+                 name.find("ssm_dt.bias") != std::string::npos) {
+            r = 1; c = plan_.ssm_inner / plan_.ssm_state; // per value-head
+        }
+        else if (name.find("ssm_norm.weight") != std::string::npos) {
+            r = 1; c = plan_.ssm_state; // ONE shared norm over state dims
         }
         // Shared expert gate: [n_embd] per token.
         else if (name.find("ffn_gate_inp_shexp") != std::string::npos) {
