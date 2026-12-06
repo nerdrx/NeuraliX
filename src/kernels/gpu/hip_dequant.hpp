@@ -141,6 +141,54 @@ __global__ void dequant_q4_k_kernel(const uint8_t* __restrict__ src,
     dev_dequant_q4_k_block(src + (size_t)b * 144, dst + (size_t)b * 256);
 }
 
+// ---------------------------------------------------------------------------
+// Single-lane decoders (M6.3): extract ONE expert's weight from an
+// interleaved quantization block without materializing all 256 floats.
+// Bit-identical to dequant_*_block(...)[lane] by construction (same ops,
+// same order per element).
+// ---------------------------------------------------------------------------
+
+// lane in [0, 256). Reads only ~10 bytes of the 136/144-byte block.
+__device__ __forceinline__ float dev_decode_iq4_xs_lane(const uint8_t* blk,
+                                                        int lane) {
+    const uint16_t d16 = dev_load_u16(blk);
+    const uint16_t scales_h = dev_load_u16(blk + 2);
+    const uint8_t* scales_l = blk + 4;
+    const uint8_t* qs = blk + 8;
+    const float d = dev_fp16_to_fp32(d16);
+    const int ib = lane >> 5;      // sub-block 0..7 (32 weights each)
+    const int jj = lane & 31;      // lane within sub-block
+    const int ls = ((scales_l[ib >> 1] >> 4 * (ib & 1)) & 0xF) |
+                   (((scales_h >> 2 * ib) & 3) << 4);
+    const float dl = d * (float)(ls - 32);
+    const uint8_t qbyte = qs[ib * 16 + (jj & 15)];
+    const int code = (jj < 16) ? (qbyte & 0xF) : (qbyte >> 4);
+    return dl * (float)dev_codebook(code);
+}
+
+__device__ __forceinline__ float dev_decode_q4_k_lane(const uint8_t* blk,
+                                                      int lane) {
+    const uint16_t d16 = dev_load_u16(blk);
+    const uint16_t dmin16 = dev_load_u16(blk + 2);
+    const uint8_t* scales = blk + 4;
+    const uint8_t* q = blk + 16;
+    const float d = dev_fp16_to_fp32(d16);
+    const float mn = dev_fp16_to_fp32(dmin16);
+    const int c = lane >> 6;       // 64-weight chunk 0..3
+    const int off = lane & 63;     // position within chunk
+    uint8_t sc, m;
+    dev_get_scale_min_k4(c * 2, scales, sc, m);
+    const float d1 = d * (float)sc;
+    const float m1 = mn * (float)m;
+    dev_get_scale_min_k4(c * 2 + 1, scales, sc, m);
+    const float d2 = d * (float)sc;
+    const float m2 = mn * (float)m;
+    if (off < 32) {
+        return d1 * (float)(q[c * 32 + off] & 0xF) - m1;
+    }
+    return d2 * (float)(q[c * 32 + off - 32] >> 4) - m2;
+}
+
 } // namespace kernels
 } // namespace neuralix
 

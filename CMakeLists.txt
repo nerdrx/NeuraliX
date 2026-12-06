@@ -91,6 +91,7 @@ file(GLOB TEST_SOURCES "tests/*.cpp")
 # messages); the CPU CMake build has no HIP toolchain — exclude them.
 list(FILTER TEST_SOURCES EXCLUDE REGEX "test_hip_gemv.cpp$")
 list(FILTER TEST_SOURCES EXCLUDE REGEX "test_hip_dequant.cpp$")
+list(FILTER TEST_SOURCES EXCLUDE REGEX "test_hip_moe.cpp$")
 list(FILTER TEST_SOURCES EXCLUDE REGEX "test_gpu_gemv_backend.cpp$")
 list(FILTER TEST_SOURCES EXCLUDE REGEX "bench_hip_gemv.cpp$")
 
