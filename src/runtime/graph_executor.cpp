@@ -783,4 +783,476 @@ bool GraphExecutor::decode_step(int32_t token, float* logits_out, const ForwardC
     return forward(&token, 1, logits_out, cfg);
 }
 
+// =====================================================================
+// M6.4 incremental decode (KV-cache). The stateless forward() above stays
+// the reference path; the cache-aware path below produces bitwise-identical
+// logits per step while caching the ONLY cross-token state:
+//   - F-blocks: causal k/v pools (keys IMROPE-rotated at absolute positions)
+//   - R-blocks: conv1d sliding-window rows (raw qkv, last conv_k-1)
+// Everything else (hc streams, DeltaNet state, MoE routing) is per-token
+// in this reference, so a 1-token forward over the new token alone — fed
+// the cached conv history — reproduces the growing-sequence forward exactly.
+// =====================================================================
+namespace {
+struct FCacheCtx {
+    // Per F-layer slice of the k/v pool + the current token's rows.
+    std::vector<float>& k_pool;   // [n_kv_rows, n_head_kv*head_dim] rotated keys
+    std::vector<float>& v_pool;   // same shape, raw values
+    int& n_kv;                    // rows currently cached (before this token)
+};
+struct RCacheCtx {
+    std::vector<float>& conv_rows; // [(conv_k-1), conv_ch] raw qkv (oldest first)
+};
+} // namespace
+
+// Sparse-attention block body shared by forward() and decode_cached():
+// identical math; the cache variant reads k/v from the pool (appending the
+// new token's rotated key/raw value) instead of rebuilding per-forward pools.
+// Implemented in decode_cached section below via run_sparse_attention_block
+// with cache_ctx == nullptr for the stateless path.
+
+bool GraphExecutor::run_sparse_attention_block_cached(
+        int il, const float* mixed, float* out,
+        const std::vector<float>& k_pool, const std::vector<float>& v_pool,
+        int n_kv, std::vector<float>* out_k, std::vector<float>* out_v) const {
+    // n_kv = rows already cached BEFORE this token; this token is appended as
+    // row n_kv. mixed: [1, n_embd] (single decode token). out: [1, n_embd].
+    // out_k/out_v (optional): the appended rotated key / raw value rows, so
+    // the caller can extend the pool.
+    const std::string prefix = "blk." + std::to_string(il);
+    const int n_embd = plan_.n_embd;
+    const int head_dim = plan_.head_dim;
+    const int n_head_q = plan_.n_head_q;
+    const int n_head_kv = plan_.n_head_kv;
+    const int idx_dim = plan_.idx_dim;
+
+    const int row_w = head_dim * n_head_kv;
+
+    // ---- projections for the single new token ----
+    size_t w_q_r, w_q_c;
+    const float* w_q = fetch_matrix(*weights_, prefix + ".attn_q.weight", w_q_r, w_q_c);
+    std::vector<float> q_gate(2 * head_dim * n_head_q);
+    for (int o = 0; o < 2 * head_dim * n_head_q; ++o) {
+        float acc = 0.0f;
+        for (int i = 0; i < n_embd; ++i) acc += mixed[i] * w_q[(size_t)i * (2 * head_dim * n_head_q) + o];
+        q_gate[o] = acc;
+    }
+    std::vector<float> q(n_head_q * head_dim);
+    std::vector<float> gate(n_head_q * head_dim);
+    const int per_head = 2 * head_dim;
+    for (int h = 0; h < n_head_q; ++h) {
+        const float* src_row = q_gate.data() + h * per_head;
+        std::memcpy(q.data() + h * head_dim, src_row, head_dim * sizeof(float));
+        std::memcpy(gate.data() + h * head_dim, src_row + head_dim, head_dim * sizeof(float));
+    }
+
+    size_t w_k_r, w_k_c;
+    const float* w_k = fetch_matrix(*weights_, prefix + ".attn_k.weight", w_k_r, w_k_c);
+    size_t w_v_r, w_v_c;
+    const float* w_v = fetch_matrix(*weights_, prefix + ".attn_v.weight", w_v_r, w_v_c);
+    std::vector<float> k_new(row_w), v_new(row_w);
+    for (int o = 0; o < row_w; ++o) {
+        float acc_k = 0.0f, acc_v = 0.0f;
+        for (int i = 0; i < n_embd; ++i) {
+            acc_k += mixed[i] * w_k[(size_t)i * row_w + o];
+            acc_v += mixed[i] * w_v[(size_t)i * row_w + o];
+        }
+        k_new[o] = acc_k;
+        v_new[o] = acc_v;
+    }
+
+    // q/k RMSNorm (per head, shared weight [head_dim]) — same as stateless.
+    size_t w_qn_r, w_qn_c;
+    const float* w_q_norm = fetch_matrix(*weights_, prefix + ".attn_q_norm.weight", w_qn_r, w_qn_c);
+    size_t w_kn_r, w_kn_c;
+    const float* w_k_norm = fetch_matrix(*weights_, prefix + ".attn_k_norm.weight", w_kn_r, w_kn_c);
+    for (int h = 0; h < n_head_q; ++h) {
+        kernels::rms_norm(q.data() + h * head_dim, w_q_norm, plan_.rms_eps, head_dim);
+    }
+    for (int h = 0; h < n_head_kv; ++h) {
+        kernels::rms_norm(k_new.data() + h * head_dim, w_k_norm, plan_.rms_eps, head_dim);
+    }
+
+    // ---- IMROPE: q at absolute pos n_kv; new k at absolute pos n_kv ----
+    kernels::RoPEConfig rope;
+    kernels::rope_apply_prefill(rope, q.data(), 1, n_head_q, head_dim, n_kv);
+    kernels::rope_apply_prefill(rope, k_new.data(), 1, n_head_kv, head_dim, n_kv);
+
+    // ---- assemble the full causal k/v view: cached rows + new row ----
+    const int n_total = n_kv + 1;
+    std::vector<float> k_full((size_t)n_total * row_w);
+    std::vector<float> v_full((size_t)n_total * row_w);
+    std::memcpy(k_full.data(), k_pool.data(), (size_t)n_kv * row_w * sizeof(float));
+    std::memcpy(v_full.data(), v_pool.data(), (size_t)n_kv * row_w * sizeof(float));
+    std::memcpy(k_full.data() + (size_t)n_kv * row_w, k_new.data(), row_w * sizeof(float));
+    std::memcpy(v_full.data() + (size_t)n_kv * row_w, v_new.data(), row_w * sizeof(float));
+    if (out_k) { *out_k = std::move(k_new); }
+    if (out_v) { *out_v = std::move(v_new); }
+
+    // Causal mask: the single query row sits at the LAST position and may
+    // attend to every cached cell (all zeros = keep all). The kernel reads
+    // row 0 of an [n_tokens=1, n_kv] mask.
+    std::vector<float> mask((size_t)n_total, 0.0f);
+
+    // ---- masked GQA attention (same kernel as stateless path) ----
+    kernels::FSAConfig fsa;
+    fsa.n_head_q = n_head_q;
+    fsa.n_head_kv = n_head_kv;
+    fsa.head_dim = head_dim;
+    fsa.idx_dim = idx_dim;
+    fsa.n_idx_head = plan_.n_idx_head;
+    fsa.idx_top_k = plan_.idx_top_k;
+    fsa.kpool = plan_.kpool;
+    fsa.kq_scale = 1.0f / std::sqrt((float)head_dim);
+    std::vector<float> attn_out(n_head_q * head_dim);
+    if (!kernels::gqa_sparse_attention(q.data(), k_full.data(), v_full.data(),
+                                       mask.data(), attn_out.data(),
+                                       1, n_total, fsa)) {
+        return false;
+    }
+
+    kernels::attention_gate(attn_out.data(), gate.data(), (int)attn_out.size());
+
+    // attn_output: [n_head_q*head_dim, n_embd].
+    size_t w_ao_r, w_ao_c;
+    const float* w_attn_out = fetch_matrix(*weights_, prefix + ".attn_output.weight", w_ao_r, w_ao_c);
+    for (int o = 0; o < n_embd; ++o) {
+        float acc = 0.0f;
+        for (int i = 0; i < n_head_q * head_dim; ++i) {
+            acc += attn_out[i] * w_attn_out[(size_t)i * n_embd + o];
+        }
+        out[o] = acc;
+    }
+    return true;
+}
+
+bool GraphExecutor::run_recurrent_block_cached(int il, const float* mixed, float* out,
+                                               std::vector<float>& conv_rows,
+                                               std::vector<float>* appended_row) const {
+    // Single-token DeltaNet block with the conv sliding window carried in
+    // `conv_rows` (raw qkv rows, oldest first, at most conv_k-1 of them).
+    // `appended_row` (optional): the raw qkv row of THIS token (pre-conv),
+    // so the caller can slide the window. Identical math to
+    // run_recurrent_block's per-token pipeline.
+    const std::string prefix = "blk." + std::to_string(il);
+    const int n_embd = plan_.n_embd;
+    const int s_v = plan_.ssm_state;
+    const int h_v = plan_.ssm_inner / plan_.ssm_state;
+    const int h_k = plan_.ssm_k_heads;
+    const int conv_ch = 2 * h_k * s_v + h_v * s_v;
+    const int conv_k = plan_.ssm_conv_kernel;
+
+    // attn_qkv_gate for the single token. BITWISE contract: use the same
+    // parallel_gemv (same K, C, n_out, chunking) as the stateless path so
+    // the accumulation order — and therefore the bits — match exactly.
+    size_t w_qkvz_r, w_qkvz_c;
+    const float* w_qkvz = fetch_matrix(*weights_, prefix + ".attn_qkv_gate.weight", w_qkvz_r, w_qkvz_c);
+    std::vector<float> qkvz(conv_ch + plan_.ssm_inner);
+    parallel_gemv(mixed, w_qkvz, n_embd, conv_ch + plan_.ssm_inner,
+                  qkvz.data(), conv_ch + plan_.ssm_inner);
+    const float* z = qkvz.data() + conv_ch;
+
+    // Build the conv input window: [history rows..., new row], zero-padded
+    // at the front to conv_k rows (matches the stateless zero-pad semantics
+    // for idx < 0, and identical arithmetic order for idx >= 0).
+    std::vector<float> window((size_t)conv_k * conv_ch, 0.0f);
+    const int hist = (int)conv_rows.size() / conv_ch; // rows available (< conv_k)
+    // Place history at the END of the window (most recent last), new row after.
+    // window layout: row j corresponds to absolute position (n_pos - conv_k + j),
+    // where n_pos = number of tokens already in the sequence.
+    // We fill: last (hist+1) rows = history then new token; front stays zero.
+    for (int r = 0; r < hist; ++r) {
+        std::memcpy(window.data() + (size_t)(conv_k - hist - 1 + r) * conv_ch,
+                    conv_rows.data() + (size_t)r * conv_ch, conv_ch * sizeof(float));
+    }
+    std::memcpy(window.data() + (size_t)(conv_k - 1) * conv_ch,
+                qkvz.data(), conv_ch * sizeof(float));
+    if (appended_row) *appended_row = std::vector<float>(qkvz.begin(), qkvz.begin() + conv_ch);
+
+    // conv1d over the window (depthwise, kernel [conv_k, conv_ch]).
+    size_t w_conv_r, w_conv_c;
+    const float* w_conv = fetch_matrix(*weights_, prefix + ".ssm_conv1d.weight", w_conv_r, w_conv_c);
+    std::vector<float> conv_out(conv_ch);
+    for (int c = 0; c < conv_ch; ++c) {
+        float acc = 0.0f;
+        for (int k = 0; k < conv_k; ++k) {
+            acc += window[(size_t)k * conv_ch + c] * w_conv[(size_t)k * conv_ch + c];
+        }
+        conv_out[c] = acc;
+    }
+    kernels::silu(conv_out.data(), conv_out.data(), conv_ch);
+
+    const float* q = conv_out.data();
+    const float* k = conv_out.data() + h_k * s_v;
+    const float* v = conv_out.data() + 2 * h_k * s_v;
+
+    // L2 normalize q and k (per head) — same as stateless.
+    const float eps = plan_.rms_eps;
+    for (int h = 0; h < h_k; ++h) {
+        float* qh = (float*)q + h * s_v;
+        float norm_sq = 0.0f;
+        for (int i = 0; i < s_v; ++i) norm_sq += qh[i] * qh[i];
+        const float inv = 1.0f / std::sqrt(norm_sq + eps);
+        for (int i = 0; i < s_v; ++i) qh[i] *= inv;
+    }
+    for (int h = 0; h < h_k; ++h) {
+        float* kh = (float*)k + h * s_v;
+        float norm_sq = 0.0f;
+        for (int i = 0; i < s_v; ++i) norm_sq += kh[i] * kh[i];
+        const float inv = 1.0f / std::sqrt(norm_sq + eps);
+        for (int i = 0; i < s_v; ++i) kh[i] *= inv;
+    }
+
+    // DeltaNet state: zero per token (reference semantics), single token.
+    std::vector<float> state((size_t)h_v * s_v * s_v, 0.0f);
+
+    // beta/alpha for the single token.
+    size_t w_ba_r, w_ba_c;
+    const float* w_beta_alpha = fetch_matrix(*weights_, prefix + ".ssm_beta_alpha.weight", w_ba_r, w_ba_c);
+    std::vector<float> beta_alpha(2 * h_v);
+    parallel_gemv(mixed, w_beta_alpha, n_embd, 2 * h_v, beta_alpha.data(), h_v);
+    for (int h = 0; h < h_v; ++h) beta_alpha[h + h_v] = beta_alpha[h];
+    for (int h = 0; h < h_v; ++h) beta_alpha[h] = 1.0f / (1.0f + std::exp(-beta_alpha[h]));
+
+    // gate (simplified scalar mode: ssm_a * softplus(alpha + ssm_dt.bias)).
+    kernels::DeltaNetConfig dn_cfg;
+    dn_cfg.s_v = s_v;
+    dn_cfg.h_v = h_v;
+    dn_cfg.h_k = h_k;
+    std::vector<float> gate_vals(h_v);
+    const float* ssm_a = weights_->get_tensor_1d(prefix + ".ssm_a");
+    const float* ssm_dt_bias = weights_->get_tensor_1d(prefix + ".ssm_dt.bias");
+    for (int h = 0; h < h_v; ++h) {
+        float alpha = beta_alpha[h + h_v] + ssm_dt_bias[h];
+        alpha = std::log(1.0f + std::exp(alpha));
+        gate_vals[h] = alpha * ssm_a[h];
+    }
+
+    std::vector<float> attn_out(h_v * s_v);
+    kernels::gated_delta_net_seq(q, k, v, gate_vals.data(), false, beta_alpha.data(),
+                                 state.data(), attn_out.data(), 1, dn_cfg);
+
+    // norm_gated: RMSNorm(attn_out) * sigmoid(z).
+    const float* w_ssm_norm = weights_->get_tensor_1d(prefix + ".ssm_norm.weight");
+    for (int h = 0; h < h_v; ++h) {
+        float* head = attn_out.data() + h * s_v;
+        kernels::rms_norm(head, w_ssm_norm, plan_.rms_eps, s_v);
+        for (int i = 0; i < s_v; ++i) {
+            head[i] *= 1.0f / (1.0f + std::exp(-z[(size_t)h * s_v + i]));
+        }
+    }
+
+    // ssm_out: [ssm_inner, n_embd].
+    size_t w_so_r, w_so_c;
+    const float* w_ssm_out = fetch_matrix(*weights_, prefix + ".ssm_out.weight", w_so_r, w_so_c);
+    parallel_gemv(attn_out.data(), w_ssm_out, plan_.ssm_inner, n_embd, out, n_embd);
+    return true;
+}
+
+bool GraphExecutor::prefill(const int32_t* tokens, int n_tokens,
+                            float* logits_last_out, DecodeCache& cache) const {
+    // Build the cache by running the STATELESS forward on the prompt (which
+    // is the reference), then extracting the per-layer cache state. This is
+    // O(n^2) once per prompt but guarantees the cache matches the reference
+    // exactly; decode_cached() is then O(1) per token.
+    if (!tokens || n_tokens <= 0) return false;
+    std::vector<float> logits((size_t)n_tokens * plan_.vocab);
+    if (!forward(tokens, n_tokens, logits.data())) return false;
+    if (logits_last_out) {
+        std::memcpy(logits_last_out, logits.data() + (size_t)(n_tokens - 1) * plan_.vocab,
+                    plan_.vocab * sizeof(float));
+    }
+
+    // Re-derive cache state from the prompt by re-running each block's
+    // projections over the prompt (cheap relative to the full forward, and
+    // keeps this method independent of forward()'s internals).
+    cache = DecodeCache{};
+    cache.n_cached = n_tokens;
+    cache.active = true;
+    // Indexed by LAYER index (il) so decode_cached can look up directly;
+    // entries for non-applicable layer kinds stay empty.
+    cache.conv_rows.assign(plan_.n_layers, {});
+    cache.k_pool.assign(plan_.n_layers, {});
+    cache.v_pool.assign(plan_.n_layers, {});
+
+    const int row_w = plan_.head_dim * plan_.n_head_kv;
+    const int n_embd = plan_.n_embd;
+    const int s_v = plan_.ssm_state;
+    const int h_v = plan_.ssm_inner / plan_.ssm_state;
+    const int h_k = plan_.ssm_k_heads;
+    const int conv_ch = 2 * h_k * s_v + h_v * s_v;
+    const int conv_k = plan_.ssm_conv_kernel;
+
+    // We need the hc-mixed input per block for the whole prompt. Reuse the
+    // stateless machinery: run hc_mix per block over the full prompt.
+    // (forward() already did this; recomputing here is O(n) per block but
+    // only once per prefill.)
+    std::vector<float> emb((size_t)n_tokens * plan_.n_embd);
+    if (!embed(tokens, n_tokens, emb.data())) return false;
+    std::vector<float> res((size_t)n_tokens * plan_.hc * plan_.n_embd);
+    HCParams p;
+    p.n_embd = plan_.n_embd; p.hc = plan_.hc; p.low_rank = plan_.low_rank; p.rms_eps = plan_.rms_eps;
+    hc_init(emb.data(), res.data(), n_tokens, p);
+
+    std::vector<float> mixed((size_t)n_tokens * plan_.n_embd);
+    std::vector<float> inject((size_t)n_tokens * plan_.hc);
+    std::vector<float> sub_out((size_t)n_tokens * plan_.n_embd);
+
+    for (int il = 0; il < plan_.n_layers; ++il) {
+        const BlockPlan* b = plan_.block(il);
+        const std::string prefix = "blk." + std::to_string(il);
+        if (!run_hc_mix(res.data(), prefix + ".hc_attn", mixed.data(), inject.data(), n_tokens)) return false;
+
+        if (b->kind == LayerKind::Recurrent) {
+            // Recompute the raw qkv rows for the whole prompt, keep the last conv_k-1.
+            size_t w_qkvz_r, w_qkvz_c;
+            const float* w_qkvz = fetch_matrix(*weights_, prefix + ".attn_qkv_gate.weight", w_qkvz_r, w_qkvz_c);
+            std::vector<float> qkvz((size_t)n_tokens * (conv_ch + plan_.ssm_inner));
+            for (int t = 0; t < n_tokens; ++t) {
+                parallel_gemv(mixed.data() + (size_t)t * n_embd, w_qkvz, n_embd,
+                              conv_ch + plan_.ssm_inner,
+                              qkvz.data() + (size_t)t * (conv_ch + plan_.ssm_inner),
+                              conv_ch + plan_.ssm_inner);
+            }
+            std::vector<float> rows;
+            const int keep = std::min(n_tokens, conv_k - 1);
+            for (int t = n_tokens - keep; t < n_tokens; ++t) {
+                rows.insert(rows.end(), qkvz.data() + (size_t)t * (conv_ch + plan_.ssm_inner),
+                            qkvz.data() + (size_t)t * (conv_ch + plan_.ssm_inner) + conv_ch);
+            }
+            cache.conv_rows[(size_t)il] = std::move(rows);
+            // Advance the residual so the NEXT block sees the right input.
+            if (!run_recurrent_block(il, mixed.data(), sub_out.data(), n_tokens)) return false;
+            if (!run_hc_combine(res.data(), sub_out.data(), inject.data(), n_tokens)) return false;
+        } else {
+            // Recompute k/v for the whole prompt; store ROTATED keys + raw values.
+            kernels::RoPEConfig rope;
+            const int n_head_kv = plan_.n_head_kv, head_dim = plan_.head_dim;
+            size_t w_k_r, w_k_c;
+            const float* w_k = fetch_matrix(*weights_, prefix + ".attn_k.weight", w_k_r, w_k_c);
+            size_t w_v_r, w_v_c;
+            const float* w_v = fetch_matrix(*weights_, prefix + ".attn_v.weight", w_v_r, w_v_c);
+            std::vector<float> k((size_t)n_tokens * row_w);
+            std::vector<float> v((size_t)n_tokens * row_w);
+            for (int t = 0; t < n_tokens; ++t) {
+                for (int o = 0; o < row_w; ++o) {
+                    float acc_k = 0.0f, acc_v = 0.0f;
+                    for (int i = 0; i < n_embd; ++i) {
+                        acc_k += mixed[(size_t)t * n_embd + i] * w_k[(size_t)i * row_w + o];
+                        acc_v += mixed[(size_t)t * n_embd + i] * w_v[(size_t)i * row_w + o];
+                    }
+                    k[(size_t)t * row_w + o] = acc_k;
+                    v[(size_t)t * row_w + o] = acc_v;
+                }
+            }
+            // k RMSNorm (per head) then IMROPE at absolute positions 0..n-1.
+            size_t w_kn_r, w_kn_c;
+            const float* w_k_norm = fetch_matrix(*weights_, prefix + ".attn_k_norm.weight", w_kn_r, w_kn_c);
+            for (int t = 0; t < n_tokens; ++t) {
+                for (int h = 0; h < n_head_kv; ++h) {
+                    kernels::rms_norm(k.data() + (size_t)t * row_w + h * head_dim,
+                                      w_k_norm, plan_.rms_eps, head_dim);
+                }
+            }
+            kernels::rope_apply_prefill(rope, k.data(), n_tokens, n_head_kv, head_dim, 0);
+            cache.k_pool[(size_t)il] = std::move(k);
+            cache.v_pool[(size_t)il] = std::move(v);
+            // Advance the residual.
+            if (!run_sparse_attention_block(il, mixed.data(), sub_out.data(), n_tokens)) return false;
+            if (!run_hc_combine(res.data(), sub_out.data(), inject.data(), n_tokens)) return false;
+        }
+
+        // FFN half (advances the residual for the next block).
+        if (!run_hc_mix(res.data(), prefix + ".hc_ffn", mixed.data(), inject.data(), n_tokens)) return false;
+        if (!run_moe_ffn(il, mixed.data(), sub_out.data(), n_tokens)) return false;
+        if (!run_hc_combine(res.data(), sub_out.data(), inject.data(), n_tokens)) return false;
+    }
+    return true;
+}
+
+bool GraphExecutor::decode_cached(int32_t token, DecodeCache& cache,
+                                  float* logits_last_out, const ForwardConfig& cfg) const {
+    if (!cache.active || !logits_last_out) return false;
+    (void)cfg;
+    try {
+        const int n_embd = plan_.n_embd;
+        const size_t vocab = plan_.vocab;
+
+        // Embed the single new token.
+        emb_scratch_.resize(n_embd);
+        if (!embed(&token, 1, emb_scratch_.data())) return false;
+        res_scratch_.resize((size_t)plan_.hc * n_embd);
+        mixed_scratch_.resize(n_embd);
+        inject_scratch_.resize(plan_.hc);
+        sublayer_out_.resize(n_embd);
+        HCParams p;
+        p.n_embd = n_embd; p.hc = plan_.hc; p.low_rank = plan_.low_rank; p.rms_eps = plan_.rms_eps;
+        hc_init(emb_scratch_.data(), res_scratch_.data(), 1, p);
+
+        const int pos = cache.n_cached; // absolute position of the new token
+        for (int il = 0; il < plan_.n_layers; ++il) {
+            const BlockPlan* b = plan_.block(il);
+            const std::string prefix = "blk." + std::to_string(il);
+            if (!run_hc_mix(res_scratch_.data(), prefix + ".hc_attn",
+                            mixed_scratch_.data(), inject_scratch_.data(), 1)) return false;
+
+            if (b->kind == LayerKind::Recurrent) {
+                std::vector<float> appended;
+                if (!run_recurrent_block_cached(il, mixed_scratch_.data(),
+                                                sublayer_out_.data(),
+                                                cache.conv_rows[(size_t)il], &appended)) {
+                    return false;
+                }
+                // Slide the conv window: drop oldest, append the new row.
+                auto& rows = cache.conv_rows[(size_t)il];
+                const size_t conv_ch_sz = appended.size();
+                const size_t max_rows = (size_t)(plan_.ssm_conv_kernel - 1);
+                if (rows.size() >= max_rows * conv_ch_sz) {
+                    rows.erase(rows.begin(), rows.begin() + conv_ch_sz);
+                }
+                rows.insert(rows.end(), appended.begin(), appended.end());
+            } else {
+                std::vector<float> out_k, out_v;
+                if (!run_sparse_attention_block_cached(il, mixed_scratch_.data(),
+                                                       sublayer_out_.data(),
+                                                       cache.k_pool[(size_t)il],
+                                                       cache.v_pool[(size_t)il],
+                                                       cache.n_cached, &out_k, &out_v)) {
+                    return false;
+                }
+                cache.k_pool[(size_t)il].insert(cache.k_pool[(size_t)il].end(),
+                                                out_k.begin(), out_k.end());
+                cache.v_pool[(size_t)il].insert(cache.v_pool[(size_t)il].end(),
+                                                out_v.begin(), out_v.end());
+            }
+            if (!run_hc_combine(res_scratch_.data(), sublayer_out_.data(),
+                                inject_scratch_.data(), 1)) return false;
+
+            if (!run_hc_mix(res_scratch_.data(), prefix + ".hc_ffn",
+                            mixed_scratch_.data(), inject_scratch_.data(), 1)) return false;
+            if (!run_moe_ffn(il, mixed_scratch_.data(), sublayer_out_.data(), 1)) return false;
+            if (!run_hc_combine(res_scratch_.data(), sublayer_out_.data(),
+                                inject_scratch_.data(), 1)) return false;
+        }
+
+        // Final mixer + logits for the single token.
+        std::vector<float> logits(vocab);
+        if (!run_final_mixer(res_scratch_.data(), logits.data(), 1)) return false;
+        std::memcpy(logits_last_out, logits.data(), vocab * sizeof(float));
+        cache.n_cached = pos + 1;
+        return true;
+    } catch (const std::exception& e) {
+        std::cerr << "decode_cached exception: " << e.what() << std::endl;
+        return false;
+    }
+}
+
+size_t GraphExecutor::cache_bytes(const DecodeCache& cache) const {
+    size_t bytes = 0;
+    for (const auto& r : cache.conv_rows) bytes += r.size() * sizeof(float);
+    for (const auto& k : cache.k_pool) bytes += k.size() * sizeof(float);
+    for (const auto& v : cache.v_pool) bytes += v.size() * sizeof(float);
+    return bytes;
+}
+
 } // namespace neuralix::runtime

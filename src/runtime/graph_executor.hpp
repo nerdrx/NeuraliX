@@ -395,6 +395,36 @@ struct ForwardConfig {
     int seed = 42;             // for test-only synthetic weights
 };
 
+// M6.4: incremental decode session. Carries the ONLY per-sequence state a
+// Qwen4 forward actually needs between tokens:
+//   - F-blocks (sparse attention): causal k/v pools. Pooled keys are
+//     IMROPE-rotated at ABSOLUTE positions, so decode appends must know
+//     the global token index (n_cached below).
+//   - R-blocks (DeltaNet): conv1d sliding-window state = the last
+//     (conv_k-1) raw qkv rows per recurrent layer. (DeltaNet's per-token
+//     state matrix is zero-initialized per token in this reference, and
+//     residuals are per-token embeddings — no cross-token residual state.)
+// Bytes per layer (FP32):
+//   F-block: 2 * n_head_kv * head_dim * 4 per cached token (k+v pools)
+//   R-block: (ssm_conv_kernel - 1) * (2*ssm_k_heads*ssm_state
+//            + (ssm_inner/ssm_state)*ssm_state) * 4  (conv window, bounded)
+// hc streams are per-token (hc_init broadcasts each token's own embedding)
+// and cost nothing across steps.
+struct DecodeCache {
+    bool active = false;          // set after a successful prefill
+    int n_cached = 0;             // tokens whose k/v are in the pools
+
+    // R-blocks: conv window state. Per recurrent layer:
+    //   conv_rows: [(conv_k-1), conv_ch] raw qkv rows (oldest first);
+    //              empty at sequence start (conv zero-pads, see executor).
+    std::vector<std::vector<float>> conv_rows;
+
+    // F-blocks: causal k/v pools. Per sparse layer:
+    //   k_pool / v_pool: [n_cached, n_head_kv * head_dim] ROTATED keys / raw values.
+    std::vector<std::vector<float>> k_pool;
+    std::vector<std::vector<float>> v_pool;
+};
+
 // GraphExecutor: runs a Qwen4-35B-A3B forward pass on CPU tensors.
 // Topology transcribed from qwen4exp.cpp graph() (lines 500-587).
 class GraphExecutor {
@@ -411,6 +441,18 @@ public:
     // Single-token decode (convenience wrapper for forward with n_tokens=1).
     bool decode_step(int32_t token, float* logits_out,
                      const ForwardConfig& cfg = ForwardConfig{}) const;
+
+    // ---- M6.4 incremental decode (O(1) per token) ----
+    // Prefill the prompt, building the DecodeCache (k/v pools + conv
+    // windows). Equivalent to forward(prompt) but leaves `cache` ready.
+    bool prefill(const int32_t* tokens, int n_tokens, float* logits_last_out,
+                 DecodeCache& cache) const;
+    // Append one token to the cache and produce its logits. Requires a
+    // prior prefill on the same cache. logits_last_out: [vocab].
+    bool decode_cached(int32_t token, DecodeCache& cache, float* logits_last_out,
+                       const ForwardConfig& cfg = ForwardConfig{}) const;
+    // Bytes the cache occupies for this plan (diagnostics / budget checks).
+    size_t cache_bytes(const DecodeCache& cache) const;
 
     // Plan accessor (for tests / diagnostics).
     const ModelPlan& plan() const { return plan_; }
@@ -468,6 +510,15 @@ private:
                         int n_tokens) const;
     bool run_recurrent_block(int il, const float* mixed, float* out, int n_tokens) const;
     bool run_sparse_attention_block(int il, const float* mixed, float* out, int n_tokens) const;
+    // M6.4 cache-aware single-token block variants (decode path only).
+    bool run_recurrent_block_cached(int il, const float* mixed, float* out,
+                                    std::vector<float>& conv_rows,
+                                    std::vector<float>* appended_row) const;
+    bool run_sparse_attention_block_cached(int il, const float* mixed, float* out,
+                                           const std::vector<float>& k_pool,
+                                           const std::vector<float>& v_pool,
+                                           int n_kv, std::vector<float>* out_k,
+                                           std::vector<float>* out_v) const;
     bool run_moe_ffn(int il, const float* mixed, float* out, int n_tokens) const;
     bool run_final_mixer(const float* res, float* logits, int n_tokens) const;
 };
