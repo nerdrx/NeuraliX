@@ -200,12 +200,72 @@ void test_generator_hook() {
     std::cout << "PASSED\n";
 }
 
+void test_cancel_token_isolation() {
+    std::cout << "Test: cancel tokens are per-request, not global... ";
+    ServerStatus st;
+    // Mirror RealBackend's hook logic for two hypothetical concurrent
+    // generations: A owns token 7, B owns token 8.
+    auto hook_for = [&st](uint64_t my_token) {
+        return [my_token, &st](RequestPhase, uint64_t, uint64_t) -> bool {
+            return !cancel_targeted(st.req.cancel_token.load(), my_token);
+        };
+    };
+    st.req.cancel_token.store(7); // client of A disconnected
+    CHECK(!hook_for(7)(RequestPhase::Decode, 1, 10)); // A aborts
+    CHECK(hook_for(8)(RequestPhase::Decode, 1, 10));  // B keeps generating
+    // Token 0 = "no scope": never aborts anything.
+    st.req.cancel_token.store(0);
+    CHECK(hook_for(0)(RequestPhase::Decode, 1, 10));
+    CHECK(!cancel_targeted(99, 0));
+    CHECK(!cancel_targeted(0, 5));
+    CHECK(cancel_targeted(42, 42));
+    std::cout << "PASSED\n";
+}
+
+void test_generator_token_cancel() {
+    std::cout << "Test: generator aborts via cancel token (e2e)... ";
+    ModelPlan plan = make_tiny_plan();
+    auto weights = std::make_shared<SyntheticWeightProvider>(plan, 42);
+    Generator gen(plan, weights);
+
+    GenerationConfig cfg;
+    cfg.max_new_tokens = 16;
+    cfg.cancel_token = 42;
+
+    ServerStatus st;
+    GenerationResult res;
+    // Hook mirrors RealBackend: abort only when token 42 is cancelled.
+    bool ok = gen.generate({3, 7}, cfg, nullptr, &res,
+                           [&st, &cfg](RequestPhase, uint64_t done, uint64_t) -> bool {
+                               if (done == 4) st.req.cancel_token.store(42);
+                               return !cancel_targeted(st.req.cancel_token.load(),
+                                                       cfg.cancel_token);
+                           });
+    CHECK(ok);
+    CHECK(res.finish == FinishReason::Aborted);
+    CHECK(res.generated.size() == 4);
+
+    // A request WITHOUT the token is untouched by the same cancel store.
+    st.req.cancel_token.store(0);
+    GenerationResult res2;
+    ok = gen.generate({3, 7}, cfg, nullptr, &res2,
+                      [&st](RequestPhase, uint64_t, uint64_t) -> bool {
+                          st.req.cancel_token.store(42); // someone cancels 42
+                          return !cancel_targeted(st.req.cancel_token.load(), 99);
+                      });
+    CHECK(ok);
+    CHECK(res2.finish != FinishReason::Aborted); // token 99 != 42: unaffected
+    std::cout << "PASSED\n";
+}
+
 int main() {
     std::cout << "=== Status Dashboard Framework Tests ===\n";
     test_registry_merge();
     test_eta_honesty();
     test_rings();
     test_generator_hook();
+    test_cancel_token_isolation();
+    test_generator_token_cancel();
     std::cout << "=== All status tests PASSED ===\n";
     return 0;
 }

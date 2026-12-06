@@ -34,6 +34,12 @@ struct GenerationConfig {
     // Repetition-penalty window: how many recent tokens feed
     // sampling.repeat_tokens (0 disables even if penalty != 1).
     int repeat_window = 64;
+
+    // M5.6: per-request cancel token (from GenerationBackend::
+    // reserve_cancel_token). The generator's ProgressHook aborts only when
+    // THIS token is cancelled — concurrent requests are unaffected.
+    // 0 = no cancellation scope.
+    uint64_t cancel_token = 0;
 };
 
 enum class FinishReason : uint8_t {

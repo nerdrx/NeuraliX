@@ -305,6 +305,9 @@ void register_api_routes(HttpServer& server,
                      cfg.sampling.repetition_penalty = chat.repetition_penalty;
                      cfg.sampling.seed = chat.seed;
                      cfg.stop_tokens = {backend->eos_id()};
+                     // M5.6: per-request cancel token — this request's stream
+                     // writes own it; cancelling it aborts ONLY this generation.
+                     cfg.cancel_token = backend->reserve_cancel_token();
 
                      const std::string id = make_id("chatcmpl");
                      const long created = now_epoch();
@@ -343,16 +346,16 @@ void register_api_routes(HttpServer& server,
                      StreamParser parser;
                      parser.on_content = [&](const std::string& s) {
                          if (s.empty()) return;
-                         // Write failure = client gone: ask for cancel so the
-                         // generator stops within one token (M5.6).
+                         // Write failure = client gone: cancel OUR token only
+                         // (concurrent requests keep generating, M5.6).
                          if (!sse.write_event(chat_chunk_json(id, model, created, s, nullptr))) {
-                             backend->request_cancel();
+                             backend->request_cancel(cfg.cancel_token);
                          }
                      };
                      parser.on_reasoning = [&](const std::string& s) {
                          if (s.empty()) return;
                          if (!sse.write_event(chat_chunk_json(id, model, created, s, nullptr))) {
-                             backend->request_cancel();
+                             backend->request_cancel(cfg.cancel_token);
                          }
                      };
                      GenerationResult gen;

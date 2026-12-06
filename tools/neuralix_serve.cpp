@@ -115,14 +115,15 @@ public:
         rq.tokens_done.store(0);
         rq.tokens_requested.store(static_cast<uint64_t>(cfg.max_new_tokens));
         rq.tok_per_sec.store(0.0);
-        rq.cancel_requested.store(false);
         rq.start = std::chrono::steady_clock::now();
         rq.phase.store(static_cast<int>(server::RequestPhase::Prefill));
         status_->requests_total.fetch_add(1, std::memory_order_relaxed);
 
         const auto t0 = std::chrono::steady_clock::now();
-        auto hook = [this, &rq, t0](server::RequestPhase phase, uint64_t done,
-                                    uint64_t) -> bool {
+        // Per-request cancel: abort ONLY if the cancelled token is ours.
+        const uint64_t my_token = cfg.cancel_token;
+        auto hook = [this, &rq, t0, my_token](server::RequestPhase phase,
+                                              uint64_t done, uint64_t) -> bool {
             rq.phase.store(static_cast<int>(phase));
             rq.tokens_done.store(done);
             if (phase == server::RequestPhase::Decode && done > 0) {
@@ -131,8 +132,8 @@ public:
                                       .count();
                 if (el > 0.0) rq.tok_per_sec.store(static_cast<double>(done) / el);
             }
-            // Client-cancel channel: SSE write failures set the flag.
-            return !rq.cancel_requested.load();
+            // Client-cancel channel: only OUR token aborts us.
+            return !server::cancel_targeted(rq.cancel_token.load(), my_token);
         };
 
         server::GenerationResult local;
@@ -154,11 +155,21 @@ public:
                          : res.finish == server::FinishReason::Aborted ? "abort" : "length";
         status_->record_request(rec);
         rq.phase.store(static_cast<int>(server::RequestPhase::Idle));
+        // Owner clears a cancel that targeted us, so a stale token can't
+        // affect a later request (tokens are monotonic, but be tidy).
+        if (my_token != 0) {
+            uint64_t expected = my_token;
+            rq.cancel_token.compare_exchange_strong(expected, 0ULL);
+        }
         return ok;
     }
 
-    void request_cancel() override { status_->req.cancel_requested.store(true); }
-    void clear_cancel() override { status_->req.cancel_requested.store(false); }
+    uint64_t reserve_cancel_token() override {
+        return ++cancel_token_seq_; // 0 stays reserved as "no scope"
+    }
+    void request_cancel(uint64_t token) override {
+        if (token != 0) status_->req.cancel_token.store(token);
+    }
 
     // Live dequant cache (for the dashboard CacheModule, registered after
     // construction — the cache outlives RealBackend via shared_ptr).
@@ -181,6 +192,7 @@ public:
 
 private:
     server::ServerStatus* status_;                            // dashboard core
+    std::atomic<uint64_t> cancel_token_seq_{0};              // M5.6 cancel tokens
     std::shared_ptr<const runtime::WeightProvider> weights_; // keeps mmap alive
     std::shared_ptr<const runtime::WeightProvider> cache_;   // executor's provider
     runtime::ModelPlan plan_;

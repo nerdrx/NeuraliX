@@ -98,7 +98,9 @@ public:
                  json_num(phase == static_cast<int>(RequestPhase::Idle)
                               ? 0.0
                               : elapsed_sec(r.start)));
-        json_set(o, "cancel_requested", json_bool(r.cancel_requested.load()));
+        json_set(o, "cancel_requested",
+                 json_bool(r.cancel_token.load() != 0));
+        json_set(o, "cancel_token", json_int(static_cast<int>(r.cancel_token.load() % 2147483647)));
         // ETA only when we have a real rate and remaining work — never fake it.
         JsonValue eta = json_null();
         if (done > 0 && total > done && tps > 0.0) {

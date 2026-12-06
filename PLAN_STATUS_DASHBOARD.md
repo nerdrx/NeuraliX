@@ -120,14 +120,19 @@ Wiring (all non-invasive, no behavior change):
   `cancel_requested` and the generator's ProgressHook observes it and stops
   early (finish_reason "abort" recorded in HistoryModule). This is the cancel feature.
 
-### 4. Request cancel (client disconnect)
+### 4. Request cancel (client disconnect) — SHIPPED as per-request tokens
 
-`SseStream::open()` already tracks connection liveness. The generator hook checks a
-shared `cancel_requested` atomic each token boundary; on cancel, generation stops,
-the partial result is recorded in history with `finish=aborted`, and the ErrorModule
-stays untouched (cancel is normal operation, not an error). Buffered (non-stream)
-requests cannot be cancelled mid-flight in M5 — documented limitation; the handler
-still records them in history on completion.
+Detection is via `sse.write_event()` returning false (chunk write failed =
+client gone). The cancel channel is **per request**: each handler reserves a
+monotonic token (`GenerationBackend::reserve_cancel_token()`), carries it in
+`GenerationConfig::cancel_token`, and calls `request_cancel(token)` on write
+failure. The backend's ProgressHook aborts only the generation owning that
+exact token (`cancel_targeted()` in status.hpp) — cancelling request A never
+aborts request B, so the design is already M6-concurrency-safe (the original
+plan's global flag would have cancelled everyone). The owning request clears
+its token after finishing (CAS), so stale tokens can't affect later requests.
+Buffered (non-stream) requests cannot be cancelled mid-flight in M5 —
+documented limitation; they still land in history on completion.
 
 ### 5. Quant cache stats
 

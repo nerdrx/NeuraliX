@@ -33,12 +33,14 @@ public:
     virtual std::string model_name() const = 0;
     virtual uint32_t vocab_size() const = 0;
 
-    // M5.6: client-cancel channel. The SSE handler calls request_cancel()
-    // when a chunk write fails (client gone); the backend surfaces it to
-    // the generator's ProgressHook, which aborts within one token.
-    // Default no-op for test backends.
-    virtual void request_cancel() {}
-    virtual void clear_cancel() {}
+    // M5.6: client-cancel channel, PER REQUEST (not global). Handlers acquire
+    // a cancel token before generating and call request_cancel(token) when
+    // their stream write fails (client gone); the backend aborts only the
+    // generation owning that token. Safe under M6 concurrent serving:
+    // cancelling request A never touches request B.
+    // token 0 = "no scope" (backends that don't implement cancellation).
+    virtual uint64_t reserve_cancel_token() { return 0; }
+    virtual void request_cancel(uint64_t token) { (void)token; }
 };
 
 // Process-wide telemetry (served at GET /metrics).

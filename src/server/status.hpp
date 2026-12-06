@@ -35,7 +35,11 @@ struct RequestState {
     std::atomic<uint64_t> tokens_done{0};
     std::atomic<uint64_t> tokens_requested{0};
     std::atomic<int> phase{static_cast<int>(RequestPhase::Idle)};
-    std::atomic<bool> cancel_requested{false};
+    // Per-request cancel channel (M5.6): the token that was requested to be
+    // cancelled. The generating request compares it against its own
+    // GenerationConfig::cancel_token — cancelling request A never aborts
+    // request B (M6-concurrency-safe; M5 is single-flight anyway).
+    std::atomic<uint64_t> cancel_token{0};
     // Set by the handler when generation starts; modules compute elapsed/ETA.
     std::chrono::steady_clock::time_point start{};
     // Rolling decode throughput (tokens/sec), written by the progress hook.
@@ -44,10 +48,17 @@ struct RequestState {
 
 // Progress hook the Generator fires: (phase, tokens_done, tokens_total).
 // Fired once with Prefill before the first forward, then per sampled token
-// with Decode. The hook also observes RequestState::cancel_requested and
-// may stop generation early by returning false.
+// with Decode. The hook also observes the cancel channel and may stop
+// generation early by returning false.
 using ProgressHook =
     std::function<bool(RequestPhase phase, uint64_t tokens_done, uint64_t tokens_total)>;
+
+// Per-request cancel rule (shared by RealBackend and tests): a cancelled
+// token aborts a generation only when the generation owns that exact token.
+// token 0 means "no scope" — never aborts.
+inline bool cancel_targeted(uint64_t cancelled_token, uint64_t my_token) {
+    return my_token != 0 && cancelled_token == my_token;
+}
 
 // One finished request, kept in a bounded ring for the HistoryModule.
 struct RequestRecord {
