@@ -8,6 +8,7 @@
 //   - contract guards: null pointers / bad shapes return false
 // Built with hipcc (shared card: keep allocations small; ~20 MB peak here).
 #include "runtime/hip_gemv_backend.hpp"
+#include "kernels/quant/dequant_cpu.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -82,6 +83,108 @@ void run_case(HipGemvBackend& be, const Case& c, std::mt19937& rng) {
 
 } // namespace
 
+// ---------------------------------------------------------------------------
+// M6.3: moe_ffn tests — tiny synthetic geometry (~1.2 MB of quant blocks,
+// VRAM-safe on the shared card). Reference = CPU block-dequant + lane
+// extract + silu + weighted down (same construction as tests/test_hip_moe).
+// ---------------------------------------------------------------------------
+uint16_t finite_fp16(std::mt19937& rng) {
+    for (int t = 0; t < 64; ++t) {
+        uint32_t r = rng() & 0xFFFF;
+        uint32_t e = (r >> 10) & 0x1F;
+        if (e == 0 || e == 31) continue;
+        return static_cast<uint16_t>(r);
+    }
+    return 0x3C00;
+}
+
+void cpu_moe_ref(const float* x, const uint8_t* gq, const uint8_t* uq,
+                 const uint8_t* dq, const int* sel, const float* sw,
+                 float* out, int n_embd, int ffn, int K) {
+    std::vector<float> blk(512);
+    std::vector<float> h(K * ffn, 0.0f);
+    for (int s = 0; s < K; ++s) {
+        for (int f = 0; f < ffn; ++f) {
+            float g = 0.0f, u = 0.0f;
+            for (int i = 0; i < n_embd; ++i) {
+                const size_t pp = (size_t)i * ffn + f;
+                neuralix::kernels::dequant_iq4_xs_block(gq + pp * 136, blk.data());
+                g += x[i] * blk[sel[s]];
+                neuralix::kernels::dequant_iq4_xs_block(uq + pp * 136, blk.data());
+                u += x[i] * blk[sel[s]];
+            }
+            h[(size_t)s * ffn + f] = g / (1.0f + std::exp(-g)) * u;
+        }
+    }
+    for (int o = 0; o < n_embd; ++o) {
+        float acc = 0.0f;
+        for (int s = 0; s < K; ++s)
+            for (int f = 0; f < ffn; ++f) {
+                neuralix::kernels::dequant_q4_k_block(
+                    dq + ((size_t)f * n_embd + o) * 144, blk.data());
+                acc += sw[s] * h[(size_t)s * ffn + f] * blk[sel[s]];
+            }
+        out[o] = acc;
+    }
+}
+
+void run_moe_case(HipGemvBackend& be, std::mt19937& rng, int n_embd, int ffn,
+                  int K) {
+    const size_t nb = (size_t)n_embd * ffn;
+    std::vector<uint8_t> gq(nb * 136), uq(nb * 136), dq(nb * 144);
+    for (auto& v : gq) v = (uint8_t)(rng() & 0xFF);
+    for (auto& v : uq) v = (uint8_t)(rng() & 0xFF);
+    for (auto& v : dq) v = (uint8_t)(rng() & 0xFF);
+    for (size_t b = 0; b < nb; ++b) {
+        uint16_t h = finite_fp16(rng);
+        std::memcpy(&gq[b * 136], &h, 2);
+        std::memcpy(&uq[b * 136], &h, 2);
+        h = finite_fp16(rng);
+        std::memcpy(&dq[b * 144], &h, 2);
+        h = finite_fp16(rng);
+        std::memcpy(&dq[b * 144 + 2], &h, 2);
+    }
+    std::vector<float> x(n_embd), sw(K);
+    for (auto& v : x) v = (float)((int)(rng() % 2000) - 1000) / 500.0f;
+    for (auto& v : sw) v = 0.5f;
+    std::vector<int> sel(K);
+    for (auto& v : sel) v = (int)(rng() % 256);
+
+    GemvBackend::MoeFfnInput in{};
+    in.x = x.data(); in.gate_q = gq.data(); in.up_q = uq.data();
+    in.down_q = dq.data(); in.sel_experts = sel.data(); in.sel_w = sw.data();
+    in.n_embd = n_embd; in.ffn = ffn; in.K = K;
+    std::vector<float> out(n_embd, 0.0f);
+    in.out = out.data();
+
+    check(be.moe_ffn(in), "moe_ffn returns true");
+    std::vector<float> ref(n_embd);
+    cpu_moe_ref(x.data(), gq.data(), uq.data(), dq.data(), sel.data(),
+                sw.data(), ref.data(), n_embd, ffn, K);
+    double max_ref = 0, max_diff = 0;
+    for (int o = 0; o < n_embd; ++o) {
+        max_ref = std::max(max_ref, (double)std::fabs(ref[o]));
+        max_diff = std::max(max_diff, (double)std::fabs(out[o] - ref[o]));
+    }
+    int bad = 0; // second pass: scale must be final before gating
+    for (int o = 0; o < n_embd; ++o) {
+        if (std::fabs((double)out[o] - ref[o]) >
+            1e-4 * (max_ref > 0 ? max_ref : 1.0) + 1e-3 * std::fabs(ref[o]))
+            ++bad;
+    }
+    check(bad == 0, "moe_ffn within scale-normalized tolerance");
+    std::printf("      (max|ref|=%.4g max|diff|=%.4g bad=%d)\n",
+                max_ref, max_diff, bad);
+
+    // determinism: repeat bitwise
+    std::vector<float> out2(n_embd, 0.0f);
+    in.out = out2.data();
+    check(be.moe_ffn(in) && out == out2, "moe_ffn deterministic (bitwise)");
+
+    // cache hit path exercised by the repeat above; check counters moved
+    check(be.moe_hits() >= 1, "moe cache hit counted");
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("=== HipGemvBackend integration test ===\n");
@@ -136,6 +239,22 @@ int main() {
         check(!be.gemv(buf.data(), nullptr, 4, 4, buf.data(), 4, 1.0f), "null W -> false");
         check(!be.gemv(buf.data(), buf.data(), 0, 4, buf.data(), 4, 1.0f), "K=0 -> false");
         check(!be.gemv(buf.data(), buf.data(), 4, 4, buf.data(), 0, 1.0f), "n_out=0 -> false");
+    }
+
+    { // M6.3: fused MoE over native interleaved quant (tiny geometry, ~1 MB)
+        HipGemvBackend be(64ull << 20, 8ull << 20); // gemv 64 MB, moe 8 MB
+        run_moe_case(be, rng, 64, 32, 2);
+        // disabled when the moe budget is 0 => false => executor CPU path
+        HipGemvBackend be0;
+        GemvBackend::MoeFfnInput in{};
+        std::vector<float> x(4, 0.5f), out(4, 0.0f), sw(1, 1.0f);
+        std::vector<int> sel = {0};
+        std::vector<uint8_t> blk(136, 0);
+        in.x = x.data(); in.gate_q = blk.data(); in.up_q = blk.data();
+        in.down_q = blk.data(); in.sel_experts = sel.data();
+        in.sel_w = sw.data();
+        in.n_embd = 4; in.ffn = 1; in.K = 1; in.out = out.data();
+        check(!be0.moe_ffn(in), "moe disabled with 0 budget -> false");
     }
 
     std::printf(fails ? "\n=== %d FAILURES ===\n" : "\n=== ALL PASSED ===\n", fails);

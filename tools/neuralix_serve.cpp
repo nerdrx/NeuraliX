@@ -243,10 +243,43 @@ private:
     std::unique_ptr<server::Generator> gen_;
 };
 
+#ifdef NEURALIX_WITH_HIP
+// M6.3: expose the GPU backend's counters on /status. SILENT CPU FALLBACK
+// burned the M6.2b verification (OOMs invisible behind "attached" log
+// lines) — every backend call/failure must be observable.
+class BackendStatusModule : public server::StatusModule {
+public:
+    explicit BackendStatusModule(const runtime::HipGemvBackend* be) : be_(be) {}
+    std::string name() const override { return "backend"; }
+    std::string json() const override {
+        char buf[640];
+        std::snprintf(buf, sizeof(buf),
+            "{\"gemv_cached_bytes\":%llu,\"gemv_cache_hits\":%llu,"
+            "\"gemv_cache_misses\":%llu,\"moe_calls\":%llu,\"moe_hits\":%llu,"
+            "\"moe_misses\":%llu,\"moe_failures\":%llu,\"moe_cached_bytes\":%llu}",
+            (unsigned long long)be_->cached_bytes(),
+            (unsigned long long)be_->cache_hits(),
+            (unsigned long long)be_->cache_misses(),
+            (unsigned long long)be_->moe_calls(),
+            (unsigned long long)be_->moe_hits(),
+            (unsigned long long)be_->moe_misses(),
+            (unsigned long long)be_->moe_failures(),
+            (unsigned long long)be_->moe_cached_bytes());
+        return buf;
+    }
+    std::string html() const override {
+        return "<div class=\"panel\"><h3>gpu backend</h3>"
+               "<div class=\"dim\">live counters on /status (backend)</div></div>";
+    }
+private:
+    const runtime::HipGemvBackend* be_;
+};
+#endif // NEURALIX_WITH_HIP
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::cerr << "usage: neuralix-serve <model.gguf> [--port N] "
-                     "[--host H] [--cache-gb N] [--gpu-gb N] [--verbose]\n";
+                     "[--host H] [--cache-gb N] [--gpu-gb N] [--gpu-moe-gb N] [--verbose]\n";
         return 2;
     }
     std::string gguf;
@@ -255,6 +288,12 @@ int main(int argc, char** argv) {
     opts.verbose = false;
     size_t cache_bytes = 8ull << 30; // 8 GB dequant LRU (model is 33 GB)
     size_t gpu_cap_gb = 0;           // 0 = CPU only; >0 attaches the HIP backend
+    double gpu_moe_cap_gb = 0.0;     // M6.3: device LRU budget for native-quant MoE stacks
+                                     // (0 = MoE stays on CPU). DOUBLE: a
+                                     // fractional budget like 0.8 is normal
+                                     // here — one layer triple is ~0.42 GB.
+                                     // (size_t cast would truncate it to 0
+                                     // and silently disable the path.)
 
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) {
@@ -267,11 +306,13 @@ int main(int argc, char** argv) {
             opts.workers = std::atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--gpu-gb") && i + 1 < argc) {
             gpu_cap_gb = static_cast<size_t>(std::atof(argv[++i]));
+        } else if (!strcmp(argv[i], "--gpu-moe-gb") && i + 1 < argc) {
+            gpu_moe_cap_gb = std::atof(argv[++i]); // keep the fraction!
         } else if (!strcmp(argv[i], "--verbose")) {
             opts.verbose = true;
         } else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
             std::cout << "usage: neuralix-serve <model.gguf> [--port N] "
-                         "[--host H] [--cache-gb N] [--gpu-gb N] [--verbose]\n";
+                         "[--host H] [--cache-gb N] [--gpu-gb N] [--gpu-moe-gb N] [--verbose]\n";
             return 0;
         } else {
             gguf = argv[i];
@@ -305,17 +346,27 @@ int main(int argc, char** argv) {
         // warning). Caller-owned backend must outlive the server.
         std::unique_ptr<runtime::GemvBackend> gpu_backend;
 #ifdef NEURALIX_WITH_HIP
-        if (gpu_cap_gb > 0) {
+        // Backend exists when EITHER offload budget is set: --gpu-gb alone
+        // (logits head), --gpu-moe-gb alone (MoE only; the 2 GB FP32 logits
+        // W simply fails to cache and gemv() returns false => CPU path), or
+        // both.
+        if (gpu_cap_gb > 0 || gpu_moe_cap_gb > 0) {
             gpu_backend = std::make_unique<runtime::HipGemvBackend>(
-                gpu_cap_gb * (1ull << 30));
+                gpu_cap_gb * (1ull << 30),
+                static_cast<size_t>(gpu_moe_cap_gb * (1ull << 30)));
             std::cout << "[serve] --gpu-gb " << gpu_cap_gb
-                      << ": HIP gemv backend attached (device-weight LRU)"
-                      << std::endl;
+                      << ": HIP gemv backend attached (device-weight LRU)";
+            if (gpu_moe_cap_gb > 0)
+                std::cout << ", --gpu-moe-gb " << gpu_moe_cap_gb
+                          << " (fused native-quant MoE)";
+            std::cout << std::endl;
+            registry.add(std::make_unique<BackendStatusModule>(
+                static_cast<runtime::HipGemvBackend*>(gpu_backend.get())));
         }
 #else
-        if (gpu_cap_gb > 0) {
-            std::cerr << "warning: --gpu-gb ignored (binary built without "
-                         "NEURALIX_WITH_HIP)\n";
+        if (gpu_cap_gb > 0 || gpu_moe_cap_gb > 0) {
+            std::cerr << "warning: --gpu-gb/--gpu-moe-gb ignored (binary "
+                         "built without NEURALIX_WITH_HIP)\n";
         }
 #endif
 

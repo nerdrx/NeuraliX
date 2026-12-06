@@ -77,6 +77,17 @@ public:
         return plane_cache_.get_planes(file_, name, experts);
     }
 
+    // M6.3: zero-copy raw file bytes for native-quant backends (MoE expert
+    // stacks). WITHOUT this override the executor's moe_ffn hook sees an
+    // empty span and silently stays on the CPU path — the base class
+    // default. find_tensor is a small linear scan (912 tensors, 3 lookups
+    // per layer per token: negligible vs the GEMV work).
+    std::span<const uint8_t> get_tensor_raw(const std::string& name) const override {
+        const gguf::TensorInfo* ti = file_.find_tensor(name);
+        if (!ti) return {};
+        return file_.get_tensor_data(*ti);
+    }
+
     // Stats for diagnostics / /metrics.
     size_t hits() const { return hits_.load(); }
     size_t misses() const { return misses_.load(); }
