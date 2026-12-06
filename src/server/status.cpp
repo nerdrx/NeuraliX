@@ -62,6 +62,10 @@ void StatusRegistry::poll_all() {
 // Page shell: dark-themed, dependency-free, polls /status every 1.5 s.
 // CSS classes modules may use: .panel, .panel h2, .bar, .bar-fill, .kv,
 // .err, .ok. A <noscript> note explains the JSON endpoint.
+// Layout rules (M5.8): panels must never force horizontal page scroll —
+// grid children default to min-width:auto, so a wide table or long
+// unbreakable path would blow out the whole page; minmax(0,1fr) +
+// overflow:hidden on the panel contains every spill inside its card.
 // ---------------------------------------------------------------------------
 std::string page_shell() {
     return R"HTML(<!DOCTYPE html>
@@ -81,26 +85,39 @@ std::string page_shell() {
 <script>window.__nx = window.__nx || {};</script>
 <style>
   :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
   body { background:#0d1117; color:#c9d1d9; font:14px/1.5 system-ui,sans-serif;
          margin:0; padding:24px; }
   h1 { font-size:18px; color:#58a6ff; margin:0 0 4px; }
   .sub { color:#8b949e; font-size:12px; margin-bottom:20px; }
-  .grid { display:grid; gap:16px; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); }
-  .panel { background:#161b22; border:1px solid #30363d; border-radius:8px; padding:16px; }
+  .grid { display:grid; gap:16px; grid-template-columns:repeat(auto-fit,minmax(0,1fr));
+          align-items:start; }
+  .panel { background:#161b22; border:1px solid #30363d; border-radius:8px;
+           padding:16px; min-width:0; overflow:hidden; }
   .panel h2 { font-size:13px; text-transform:uppercase; letter-spacing:.08em;
               color:#8b949e; margin:0 0 12px; }
   .bar { background:#21262d; border-radius:4px; height:14px; overflow:hidden; }
   .bar-fill { background:linear-gradient(90deg,#1f6feb,#58a6ff); height:100%;
               width:0%; transition:width .4s; }
-  .kv { display:flex; justify-content:space-between; padding:2px 0;
+  .kv { display:flex; justify-content:space-between; gap:12px; padding:2px 0;
         font-variant-numeric:tabular-nums; }
-  .kv b { color:#e6edf3; font-weight:600; }
+  .kv > span { flex:0 0 auto; color:#8b949e; }
+  .kv > b { flex:0 1 auto; min-width:0; color:#e6edf3; font-weight:600;
+            text-align:right; overflow:hidden; text-overflow:ellipsis;
+            white-space:nowrap; }
   .err { color:#f85149; }
   .ok { color:#3fb950; }
   .dim { color:#8b949e; }
-  table { width:100%; border-collapse:collapse; font-size:12px; }
+  .tablewrap { overflow-x:auto; max-width:100%; }
+  table { width:100%; border-collapse:collapse; font-size:12px;
+          white-space:nowrap; }
   td,th { text-align:left; padding:3px 6px; border-bottom:1px solid #21262d; }
-  .spark { font-family:monospace; white-space:pre; color:#58a6ff; }
+  .spark { font-family:monospace; white-space:pre; color:#58a6ff;
+           max-width:100%; overflow:hidden; }
+  @media (max-width:720px) {
+    body { padding:12px; }
+    .grid { grid-template-columns:1fr; }
+  }
 </style>
 </head>
 <body>

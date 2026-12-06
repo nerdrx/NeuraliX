@@ -269,7 +269,7 @@ public:
         // Verbose llama-swap-style log: ID, time, source, task, status,
         // prompt/gen tokens, prefill/decode split, duration.
         std::string body =
-            "<div style=\"overflow-x:auto\"><table><thead><tr>"
+            "<div class=\"tablewrap\"><table><thead><tr>"
             "<th>ID</th><th>Time</th><th>Source</th><th>Task</th>"
             "<th>Status</th><th>Prompt</th><th>Gen</th>"
             "<th>Prefill</th><th>Decode</th><th>Dur</th>"
