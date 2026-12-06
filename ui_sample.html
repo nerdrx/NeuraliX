@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NeuraliX</title>
+<!-- window.__nx init MUST precede the module fragments injected at the
+     MODULES marker below: each module's inline script registers
+     window.__nx.<name> at parse time. The original M5.6 layout initialized
+     it AFTER the fragments, so every renderer threw "cannot set property of
+     undefined" and panels stayed stuck on placeholders (only the
+     server-side-rendered Build card showed data). NOTE: html_all() replaces
+     the FIRST occurrence of the marker, so this comment must not contain
+     the marker text literally. -->
+<script>window.__nx = window.__nx || {};</script>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { background:#0d1117; color:#c9d1d9; font:14px/1.5 system-ui,sans-serif;
+         margin:0; padding:24px; }
+  h1 { font-size:18px; color:#58a6ff; margin:0 0 4px; }
+  .sub { color:#8b949e; font-size:12px; margin-bottom:20px; }
+  .grid { display:grid; gap:16px; grid-template-columns:repeat(auto-fit,minmax(0,1fr));
+          align-items:start; }
+  .panel { background:#161b22; border:1px solid #30363d; border-radius:8px;
+           padding:16px; min-width:0; overflow:hidden; }
+  .panel h2 { font-size:13px; text-transform:uppercase; letter-spacing:.08em;
+              color:#8b949e; margin:0 0 12px; }
+  .bar { background:#21262d; border-radius:4px; height:14px; overflow:hidden; }
+  .bar-fill { background:linear-gradient(90deg,#1f6feb,#58a6ff); height:100%;
+              width:0%; transition:width .4s; }
+  .kv { display:flex; justify-content:space-between; gap:12px; padding:2px 0;
+        font-variant-numeric:tabular-nums; }
+  .kv > span { flex:0 0 auto; color:#8b949e; }
+  .kv > b { flex:0 1 auto; min-width:0; color:#e6edf3; font-weight:600;
+            text-align:right; overflow:hidden; text-overflow:ellipsis;
+            white-space:nowrap; }
+  .err { color:#f85149; }
+  .ok { color:#3fb950; }
+  .dim { color:#8b949e; }
+  .tablewrap { overflow-x:auto; max-width:100%; }
+  table { width:100%; border-collapse:collapse; font-size:12px;
+          white-space:nowrap; }
+  td,th { text-align:left; padding:3px 6px; border-bottom:1px solid #21262d; }
+  .spark { font-family:monospace; white-space:pre; color:#58a6ff;
+           max-width:100%; overflow:hidden; }
+  @media (max-width:720px) {
+    body { padding:12px; }
+    .grid { grid-template-columns:1fr; }
+  }
+</style>
+</head>
+<body>
+<h1>NeuraliX <span class="dim">live status</span></h1>
+<div class="sub">auto-refresh 1.5s &middot; <a style="color:#58a6ff" href="/status">/status JSON</a>
+<noscript> &middot; <span class="err">JS disabled — poll /status directly</span></noscript></div>
+<div class="grid" id="panels">
+<div class="panel" id="mod-request"><h2>Current request</h2><div class="kv"><span>phase</span><b id="rq-phase">—</b></div><div class="bar"><div class="bar-fill" id="rq-bar"></div></div><div class="kv"><span>tokens</span><b id="rq-tok">—</b></div><div class="kv"><span>speed</span><b id="rq-tps">—</b></div><div class="kv"><span>eta</span><b id="rq-eta">—</b></div><script>window.__nx.request=function(d,el){el.querySelector('#rq-phase').textContent=d.phase_name;var p=d.tokens_requested>0?(100*d.tokens_done/d.tokens_requested):0;el.querySelector('#rq-bar').style.width=p.toFixed(1)+'%';el.querySelector('#rq-tok').textContent=d.tokens_done+' / '+d.tokens_requested;el.querySelector('#rq-tps').textContent=d.tok_per_sec>0?d.tok_per_sec.toFixed(2)+' tok/s':'—';el.querySelector('#rq-eta').textContent=d.eta_sec!=null?('est. '+Math.ceil(d.eta_sec)+'s'):'—';};</script></div>
+<div class="panel" id="mod-system"><h2>Server</h2><div class="kv"><span>model</span><b id="sy-model">—</b></div><div class="kv"><span>rss</span><b id="sy-rss">—</b></div><div class="kv"><span>uptime</span><b id="sy-up">—</b></div><div class="kv"><span>requests</span><b id="sy-req">—</b></div><div class="kv"><span>prompt tokens</span><b id="sy-ptok">—</b></div><div class="kv"><span>generated</span><b id="sy-gtok">—</b></div><script>window.__nx.system=function(d,el){el.querySelector('#sy-model').textContent=d.model;el.querySelector('#sy-rss').textContent=d.rss_mb.toFixed(0)+' MB';el.querySelector('#sy-up').textContent=Math.round(d.uptime_sec)+'s';el.querySelector('#sy-req').textContent=d.requests_total;el.querySelector('#sy-ptok').textContent=(d.prompt_tokens_total||0).toLocaleString();el.querySelector('#sy-gtok').textContent=(d.tokens_total||0).toLocaleString();};</script></div>
+<div class="panel" id="mod-history"><h2>Request log</h2><div class="tablewrap"><table><thead><tr><th>ID</th><th>Time</th><th>Source</th><th>Task</th><th>Status</th><th>Prompt</th><th>Gen</th><th>Prefill</th><th>Decode</th><th>Dur</th></tr></thead><tbody id="hi-body"><tr><td class="dim" colspan="10">no requests yet</td></tr></tbody></table></div><script>window.__nx.history=function(d,el){// innerHTML safe: same-origin /status JSON; fields are numeric,// timestamps, or internal strings (finish reason, task label,// peer ip:port) — never remote/untrusted input.if(!d.length)return;function fmtT(ms){var t=new Date(ms);function p(n){return (n<10?'0':'')+n;}return p(t.getHours())+':'+p(t.getMinutes())+':'+p(t.getSeconds());}function fmtS(s){return s>0?s.toFixed(2)+'s':'—';}var rows=d.slice(-10).reverse().map(function(r){return '<tr><td>#'+r.id+'</td><td>'+fmtT(r.at_ms)+'</td>'+'<td class="dim">'+(r.source||'—')+'</td>'+'<td>'+(r.task||'—')+'</td>'+'<td class="'+(r.finish==='stop'?'ok':'dim')+'">'+r.finish+'</td>'+'<td>'+r.prompt_tokens+'</td><td>'+r.completion_tokens+'</td>'+'<td class="dim">'+fmtS(r.prefill_sec)+'</td>'+'<td class="dim">'+fmtS(r.decode_sec)+'</td>'+'<td>'+r.latency_sec.toFixed(1)+'s</td></tr>';});el.querySelector('#hi-body').innerHTML=rows.join('');};</script></div>
+<div class="panel" id="mod-throughput"><h2>Throughput (tok/s)</h2><div class="spark" id="tp-spark">—</div><div class="kv"><span>current</span><b id="tp-cur">—</b></div><script>window.__nx.throughput=function(d,el){var max=Math.max(0.001,Math.max.apply(null,d.concat([0])));var bars='\u2581';var idx=['\u2581','\u2582','\u2583','\u2584','\u2585','\u2586','\u2587','\u2588'];for(var i=0;i<d.length;i++){bars+=idx[Math.min(7,Math.round(7*d[i]/max))];}el.querySelector('#tp-spark').textContent=bars;el.querySelector('#tp-cur').textContent=(d.length?d[d.length-1]:0).toFixed(2)+' tok/s';};</script></div>
+<div class="panel" id="mod-errors"><h2>Recent errors</h2><div id="er-body" class="dim">no errors</div><script>window.__nx.errors=function(d,el){// innerHTML is safe here: `d` is our own /status JSON from the same// origin (localhost, single-user); error strings are internal// exception messages, never remote/untrusted input.if(!d.length){el.querySelector('#er-body').innerHTML='<span class="dim">no errors</span>';return;}el.querySelector('#er-body').innerHTML=d.slice(-5).reverse().map(function(e){return '<div class=\"err\">#'+e.request_id+': '+e.message+'</div>';}).join('');};</script></div>
+<div class="panel" id="mod-info"><h2>Build</h2><div class="kv"><span>version</span><b>c74af31</b></div><div class="kv"><span>model</span><b>qwen4-35b-a3b</b></div><div class="kv"><span>path</span><b class="dim">/run/media/nerdrx/69452f8b-e527-4a95-8396-66b2901dd59d/models/hub/models--orcarouter--Qwen4-35B-A3B-abliterated-GGUF/snapshots/b2a21ecd9c38ee6ce71a56015c21cadd74d0a40a/Qwen4-35B-A3B-abliterated-Mix-33G.gguf</b></div></div>
+<div class="panel" id="mod-cache"><h2>Dequant cache</h2><div class="bar"><div class="bar-fill" id="ca-bar"></div></div><div class="kv"><span>used</span><b id="ca-used">—</b></div><div class="kv"><span>hits / misses</span><b id="ca-hm">—</b></div><div class="kv"><span>evictions</span><b id="ca-ev">—</b></div><script>window.__nx.cache=function(d,el){el.querySelector('#ca-bar').style.width=Math.min(100,d.fill_pct).toFixed(1)+'%';el.querySelector('#ca-used').textContent=(d.big_bytes/1048576).toFixed(0)+' / '+(d.capacity_bytes/1048576).toFixed(0)+' MB';el.querySelector('#ca-hm').textContent=d.hits+' / '+d.misses;el.querySelector('#ca-ev').textContent=d.evictions;};</script></div>
+
+</div>
+<script>
+window.__nx = window.__nx || {}; // per-panel renderers register here
+async function poll() {
+  try {
+    const r = await fetch('/status', {cache: 'no-store'});
+    const j = await r.json();
+    for (const [name, data] of Object.entries(j.modules || {})) {
+      const el = document.getElementById('mod-' + name);
+      const fn = window.__nx[name];
+      if (el && fn) {
+        try { fn(data, el); } catch (e) { /* per-panel errors don't kill the page */ }
+      }
+    }
+  } catch (e) { /* server busy/blocked — next tick retries */ }
+  setTimeout(poll, 1500);
+}
+poll();
+</script>
+</body>
+</html>
