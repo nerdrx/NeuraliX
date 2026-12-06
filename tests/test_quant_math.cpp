@@ -154,6 +154,65 @@ void test_layout_table() {
     std::cout << "PASSED\n";
 }
 
+// M5.9 P0-a: expert-plane dequant must be BIT-EXACT vs the full-tensor
+// dequant on the same bytes (plane[k] == full[k*d2 + e] for every k, e).
+// Synthetic stack: d0*d1 blocks of 256 weights each (expert-innermost).
+// noinline barrier: LTO otherwise inlines dequant_row's whole switch into
+// this TU and flags dequant_f32's n*4 memcpy as an overread of the caller's
+// smaller quantized buffer — a false positive across the dispatch boundary.
+__attribute__((noinline)) static bool dequant_ref(int t, const uint8_t* s,
+                                                  float* d, size_t n) {
+    return dequant_row(t, s, d, n);
+}
+void test_expert_plane_bitexact() {
+    std::cout << "Test: expert plane bit-exactness... ";
+    // Deterministic pseudo-random quantized bytes.
+    auto rand_bytes = [](size_t n, uint32_t seed) {
+        std::vector<uint8_t> v(n);
+        uint32_t s = seed;
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 1664525u + 1013904223u;
+            v[i] = static_cast<uint8_t>(s >> 16);
+        }
+        return v;
+    };
+    const size_t d0 = 2, d1 = 4, d2 = 256, blocks = d0 * d1;
+    for (int type : {23, 12}) { // IQ4_XS, Q4_K
+        const size_t bb = quant_layout(type).block_bytes;
+        // Oversized buffer (+1 block): silences LTO's stringop-overread
+        // false positive — gcc can't prove dequant_row won't read past the
+        // declared block count, so hand it slack it can see.
+        auto buf = rand_bytes((blocks + 1) * bb, type * 7919u);
+        // Full-tensor dequant (reference path).
+        std::vector<float> full(blocks * d2);
+        CHECK(dequant_ref(type, buf.data(), full.data(), blocks * d2));
+        // Plane path for EVERY expert, bit-exact comparison.
+        // NB: compare BIT PATTERNS (uint32), not float ==: random bytes can
+        // produce NaN scale blocks and NaN != NaN would false-fail.
+        for (int e = 0; e < (int)d2; e += 37) { // sample experts (0,37,74,...)
+            std::vector<float> plane(blocks);
+            CHECK(dequant_expert_plane(type, buf.data(), d0, d1, d2, e, plane.data()));
+            for (size_t k = 0; k < blocks; ++k) {
+                uint32_t pb, fb;
+                std::memcpy(&pb, &plane[k], 4);
+                std::memcpy(&fb, &full[k * d2 + static_cast<size_t>(e)], 4);
+                CHECK(pb == fb);
+            }
+        }
+        // Rejection paths: unsupported type / wrong d2 / bad expert.
+        // NB: the IQ4_NL check gets ITS OWN buffer sized for 16B blocks —
+        // passing the 136B-block buffer would be a REAL over-read for the
+        // IQ4_NL decoder (LTO catches it, correctly).
+        std::vector<float> out(blocks);
+        auto buf20 = rand_bytes(blocks * quant_layout(20).block_bytes, 12345u);
+        CHECK(!dequant_expert_plane(20, buf20.data(), d0, d1, d2, 0, out.data())); // IQ4_NL unsupported
+        CHECK(!dequant_expert_plane(type, buf.data(), d0, d1, 128, 0, out.data())); // d2 != 256
+        CHECK(!dequant_expert_plane(type, buf.data(), d0, d1, d2, 256, out.data())); // oob expert
+        CHECK(!dequant_expert_plane(type, buf.data(), d0, d1, d2, -1, out.data())); // neg expert
+    }
+    std::cout << "PASSED\n";
+}
+
 // Real-model check: dequantize actual tensor slices from the loaded GGUF and
 // verify plausibility (finite, in-range) + cross-check IQ4_NL against the
 // codebook (all dequantized values must be d * codebook entry).
@@ -200,6 +259,7 @@ int main() {
         test_iq4_nl_handcrafted();
         test_bf16_f16_f32();
         test_layout_table();
+        test_expert_plane_bitexact();
         test_real_tensor_plausibility();
         std::cout << "\n=== All tests PASSED ===\n\n";
         return 0;

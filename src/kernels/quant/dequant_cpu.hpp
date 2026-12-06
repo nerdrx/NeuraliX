@@ -45,7 +45,25 @@ bool dequant_f32(const uint8_t* src, float* dst, size_t n_weights);
 struct QuantLayout { size_t block_bytes; size_t block_weights; };
 [[nodiscard]] QuantLayout quant_layout(int type_id);
 
-// Dispatch by GGUF type id (gguf::GGUFType underlying value).
+// Dispatch by GGUF type id (ggml::GGUFType underlying value).
 bool dequant_row(int type_id, const uint8_t* src, float* dst, size_t n_weights);
+
+// ---- M5.9 P0-a: single-block + expert-plane dequant -----------------------
+// Single-block decoders: the full-tensor dequantizers are thin loops over
+// these, so the expert-plane path shares the EXACT same block code —
+// bit-exactness by construction (no second transcription to drift).
+void dequant_iq4_xs_block(const uint8_t* blk, float* y); // 136 B -> 256 floats
+void dequant_q4_k_block(const uint8_t* blk, float* y);   // 144 B -> 256 floats
+
+// Dequantize ONE expert plane of an expert-innermost stacked tensor
+// [d0, d1, d2] (element (i,f,e) at linear index (i*d1+f)*d2+e) into
+// contiguous out[d0*d1]. Requires d2 == 256 (== QK_K) so every quant block
+// is exactly one (i,f) row across all experts: plane[i*d1+f] = block(i*d1+f)[e].
+// Supported: IQ4_XS (23), Q4_K (12) — the two expert-stack types in
+// Qwen4-35B-A3B (gate/up = IQ4_XS, down = Q4_K, verified via dump_tensors).
+// Returns false for other type ids / d2 != 256 (caller falls back to the
+// full-tensor path). Bit-exact vs dequant_row on the same bytes.
+bool dequant_expert_plane(int type_id, const uint8_t* src, size_t d0, size_t d1,
+                          size_t d2, int expert, float* out);
 
 } // namespace neuralix::kernels

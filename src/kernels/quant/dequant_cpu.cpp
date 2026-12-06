@@ -106,59 +106,68 @@ bool dequant_iq4_xs(const uint8_t* src, float* dst, size_t n) {
     if (n == 0) return false;
     if (n % QK_K != 0) return false;
     for (size_t b = 0; b < n / QK_K; ++b) {
-        const uint8_t* blk = src + b * 136;
-        uint16_t d16, scales_h;
-        std::memcpy(&d16, blk, 2);
-        std::memcpy(&scales_h, blk + 2, 2);
-        const uint8_t* scales_l = blk + 4;
-        const uint8_t* qs = blk + 8;
-        const float d = fp16_to_fp32(d16);
-        float* y = dst + b * QK_K;
-        for (int ib = 0; ib < 8; ++ib) {  // QK_K/32 sub-blocks
-            const int ls = ((scales_l[ib / 2] >> 4 * (ib % 2)) & 0xF) |
-                           (((scales_h >> 2 * ib) & 3) << 4);
-            const float dl = d * (float)(ls - 32);
-            const uint8_t* q = qs + ib * 16;
-            float* yy = y + ib * 32;
-            for (int j = 0; j < 16; ++j) {
-                yy[j]      = dl * (float)codebook(q[j] & 0xF);
-                yy[j + 16] = dl * (float)codebook(q[j] >> 4);
-            }
-        }
+        dequant_iq4_xs_block(src + b * 136, dst + b * QK_K);
     }
     return true;
+}
+
+// M5.9 P0-a: single-block IQ4_XS decode (extracted verbatim from the loop
+// body so full-tensor and expert-plane paths share ONE code path —
+// bit-exactness by construction).
+void dequant_iq4_xs_block(const uint8_t* blk, float* y) {
+    uint16_t d16, scales_h;
+    std::memcpy(&d16, blk, 2);
+    std::memcpy(&scales_h, blk + 2, 2);
+    const uint8_t* scales_l = blk + 4;
+    const uint8_t* qs = blk + 8;
+    const float d = fp16_to_fp32(d16);
+    for (int ib = 0; ib < 8; ++ib) {  // QK_K/32 sub-blocks
+        const int ls = ((scales_l[ib / 2] >> 4 * (ib % 2)) & 0xF) |
+                       (((scales_h >> 2 * ib) & 3) << 4);
+        const float dl = d * (float)(ls - 32);
+        const uint8_t* q = qs + ib * 16;
+        float* yy = y + ib * 32;
+        for (int j = 0; j < 16; ++j) {
+            yy[j]      = dl * (float)codebook(q[j] & 0xF);
+            yy[j + 16] = dl * (float)codebook(q[j] >> 4);
+        }
+    }
 }
 
 bool dequant_q4_k(const uint8_t* src, float* dst, size_t n) {
     if (n == 0) return false;
     if (n % QK_K != 0) return false;
     for (size_t b = 0; b < n / QK_K; ++b) {
-        const uint8_t* blk = src + b * 144;
-        uint16_t d16, dmin16;
-        std::memcpy(&d16, blk, 2);
-        std::memcpy(&dmin16, blk + 2, 2);
-        const uint8_t* scales = blk + 4;
-        const uint8_t* q = blk + 16;
-        const float d = fp16_to_fp32(d16);
-        const float min = fp16_to_fp32(dmin16);
-        float* y = dst + b * QK_K;
-        int is = 0;
-        for (size_t j = 0; j < QK_K; j += 64) {
-            uint8_t sc, m;
-            get_scale_min_k4(is + 0, scales, sc, m);
-            const float d1 = d * (float)sc;
-            const float m1 = min * (float)m;
-            get_scale_min_k4(is + 1, scales, sc, m);
-            const float d2 = d * (float)sc;
-            const float m2 = min * (float)m;
-            for (int l = 0; l < 32; ++l) y[l]      = d1 * (float)(q[l] & 0xF) - m1;
-            for (int l = 0; l < 32; ++l) y[l + 32] = d2 * (float)(q[l] >> 4) - m2;
-            q += 32;
-            is += 2;
-            y += 64;
-        }
+        dequant_q4_k_block(src + b * 144, dst + b * QK_K);
     }
     return true;
+}
+
+// M5.9 P0-a: single-block Q4_K decode (verbatim extraction, same rationale
+// as dequant_iq4_xs_block).
+void dequant_q4_k_block(const uint8_t* blk, float* y) {
+    uint16_t d16, dmin16;
+    std::memcpy(&d16, blk, 2);
+    std::memcpy(&dmin16, blk + 2, 2);
+    const uint8_t* scales = blk + 4;
+    const uint8_t* q = blk + 16;
+    const float d = fp16_to_fp32(d16);
+    const float min = fp16_to_fp32(dmin16);
+    int is = 0;
+    for (size_t j = 0; j < QK_K; j += 64) {
+        uint8_t sc, m;
+        get_scale_min_k4(is + 0, scales, sc, m);
+        const float d1 = d * (float)sc;
+        const float m1 = min * (float)m;
+        get_scale_min_k4(is + 1, scales, sc, m);
+        const float d2 = d * (float)sc;
+        const float m2 = min * (float)m;
+        for (int l = 0; l < 32; ++l) y[l]      = d1 * (float)(q[l] & 0xF) - m1;
+        for (int l = 0; l < 32; ++l) y[l + 32] = d2 * (float)(q[l] >> 4) - m2;
+        q += 32;
+        is += 2;
+        y += 64;
+    }
 }
 
 bool dequant_q5_k(const uint8_t* src, float* dst, size_t n) {
@@ -258,19 +267,49 @@ bool dequant_f32(const uint8_t* src, float* dst, size_t n) {
     return true;
 }
 
-bool dequant_row(int type_id, const uint8_t* src, float* dst, size_t n) {
+bool dequant_row(int type_id, const uint8_t* src, float* dst, size_t n_weights) {
     switch (type_id) {
-        case 0:  return dequant_f32(src, dst, n);
-        case 1:  return dequant_f16(src, dst, n);
-        case 8:  return dequant_q8_0(src, dst, n);
-        case 12: return dequant_q4_k(src, dst, n);
-        case 13: return dequant_q5_k(src, dst, n);
-        case 14: return dequant_q6_k(src, dst, n);
-        case 20: return dequant_iq4_nl(src, dst, n);
-        case 23: return dequant_iq4_xs(src, dst, n);
-        case 30: return dequant_bf16(src, dst, n);
+        case 0:  return dequant_f32(src, dst, n_weights);
+        case 1:  return dequant_f16(src, dst, n_weights);
+        case 8:  return dequant_q8_0(src, dst, n_weights);
+        case 12: return dequant_q4_k(src, dst, n_weights);
+        case 13: return dequant_q5_k(src, dst, n_weights);
+        case 14: return dequant_q6_k(src, dst, n_weights);
+        case 20: return dequant_iq4_nl(src, dst, n_weights);
+        case 23: return dequant_iq4_xs(src, dst, n_weights);
+        case 30: return dequant_bf16(src, dst, n_weights);
         default: return false;
     }
+}
+
+// M5.9 P0-a: strided single-expert-plane dequant. Each quant block covers
+// 256 consecutive linear weights == one (i,f) row across all d2=256 experts,
+// so plane[i*d1+f] is just element `expert` of block (i*d1+f). We run the
+// SHARED block decoders (bit-exact by construction) and keep 1 of 256 floats:
+// reads ~140 MB of mmap per plane, writes 4 MB — vs the old path's 1 GB FP32
+// materialization + LRU churn + swap.
+bool dequant_expert_plane(int type_id, const uint8_t* src, size_t d0, size_t d1,
+                          size_t d2, int expert, float* out) {
+    if (d2 != QK_K) return false;                 // block-per-(i,f)-row mapping
+    if (expert < 0 || static_cast<size_t>(expert) >= d2) return false;
+    if (!out) return false;
+    const size_t blocks = d0 * d1;
+    float tmp[QK_K];
+    if (type_id == 23) { // IQ4_XS
+        for (size_t b = 0; b < blocks; ++b) {
+            dequant_iq4_xs_block(src + b * 136, tmp);
+            out[b] = tmp[static_cast<size_t>(expert)];
+        }
+        return true;
+    }
+    if (type_id == 12) { // Q4_K
+        for (size_t b = 0; b < blocks; ++b) {
+            dequant_q4_k_block(src + b * 144, tmp);
+            out[b] = tmp[static_cast<size_t>(expert)];
+        }
+        return true;
+    }
+    return false; // unsupported type for the plane path
 }
 
 } // namespace neuralix::kernels

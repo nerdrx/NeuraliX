@@ -42,6 +42,34 @@ public:
     // The pointer is owned by the provider; the executor does not delete it.
     virtual const float* get_tensor(const std::string& name, size_t& rows, size_t& cols) const = 0;
 
+    // M5.9 P0-a: retrieve ONE expert plane of a stacked [d0, d1, d2] tensor
+    // (e.g. ffn_gate_exps [n_embd, expert_ffn, n_experts]) as contiguous
+    // FP32 [d0*d1]. Providers that can dequantize a single plane straight
+    // from the quantized file override this; the default dequantizes the
+    // FULL tensor and copies the strided plane out (correct, slow — the
+    // pre-P0-a behavior). The pointer is owned by the provider and valid
+    // until the next call on that provider.
+    virtual const float* get_expert_plane(const std::string& name, int expert,
+                                          size_t& rows, size_t& cols) const {
+        size_t full_r = 0, full_c = 0;
+        const float* full = get_tensor(name, full_r, full_c);
+        // 3-D stacks are served flattened as [d0*d1, d2] (see
+        // quant_cache::tensor_shape): element (i,f,e) at (i*d1+f)*d2+e.
+        if (full_c <= 1) throw std::runtime_error("get_expert_plane: not a stack: " + name);
+        if (expert < 0 || static_cast<size_t>(expert) >= full_c) {
+            throw std::runtime_error("get_expert_plane: expert " + std::to_string(expert) +
+                                     " out of range [0," + std::to_string(full_c) + ") for " + name);
+        }
+        const size_t plane_elems = full_r; // d0*d1
+        scratch_.resize(plane_elems);
+        for (size_t k = 0; k < plane_elems; ++k) {
+            scratch_[k] = full[k * full_c + static_cast<size_t>(expert)];
+        }
+        rows = plane_elems;
+        cols = 1;
+        return scratch_.data();
+    }
+
     // Convenience overload for 1-D vectors (norms, biases).
     const float* get_tensor_1d(const std::string& name, size_t& len) const {
         size_t r, c;
@@ -58,6 +86,12 @@ public:
         size_t len;
         return get_tensor_1d(name, len);
     }
+
+private:
+    // Scratch for the default get_expert_plane copy-out (const method,
+    // mutable so the virtual stays const). Executor usage is sequential,
+    // one plane at a time, so a single buffer is safe.
+    mutable std::vector<float> scratch_;
 };
 
 // Synthetic weight provider for tests: generates random FP32 weights with a seed.
@@ -81,6 +115,9 @@ public:
         cols = it->second.cols;
         return it->second.data.data();
     }
+
+    // Expert planes: synthetic provider serves FP32 already, so use the
+    // base-class copy-out default (no quantized source to dequant from).
 private:
     struct TensorData {
         std::vector<float> data;

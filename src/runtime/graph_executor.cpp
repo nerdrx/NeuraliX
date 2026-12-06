@@ -488,35 +488,46 @@ bool GraphExecutor::run_moe_ffn(int il, const float* mixed, float* out, int n_to
                               sel_idx.data(), sel_w.data(), sel_p.data());
 
         // Expert GEMMs (simplified: for each selected expert, run gate/up -> silu -> down).
+        // M5.9 P0-a: expert planes are fetched ONE AT A TIME and consumed
+        // before the next fetch — the WeightProvider contract only guarantees
+        // the returned pointer until the next call (single-scratch default;
+        // plane-cache eviction). Old path materialized the full 1 GB FP32
+        // stack per tensor (132 GB across blocks -> 27 GB swap thrash).
         for (int s = 0; s < expert_used; ++s) {
             const int e = sel_idx[s];
             const float w = sel_w[s];
 
-            // Stacked expert tensors: gate/up [n_embd, expert_ffn, n_experts],
-            // down [expert_ffn, n_embd, n_experts] — elem(i,f,e) at ((i*ffn)+f)*E+e.
-            size_t w_gate_r, w_gate_c; const float* w_gate = fetch_matrix(*weights_, prefix + ".ffn_gate_exps.weight", w_gate_r, w_gate_c);
-            size_t w_up_r, w_up_c; const float* w_up = fetch_matrix(*weights_, prefix + ".ffn_up_exps.weight", w_up_r, w_up_c);
-            size_t w_down_r, w_down_c; const float* w_down = fetch_matrix(*weights_, prefix + ".ffn_down_exps.weight", w_down_r, w_down_c);
-
-            // gate: [n_embd, expert_ffn], up: [n_embd, expert_ffn], down: [expert_ffn, n_embd]
+            // gate: [n_embd, expert_ffn] plane of ffn_gate_exps [n_embd, expert_ffn, n_experts]
+            size_t p_r = 0, p_c = 0;
+            const float* w_gate = weights_->get_expert_plane(prefix + ".ffn_gate_exps.weight", e, p_r, p_c);
             std::vector<float> gate_out(expert_ffn), up_out(expert_ffn);
             for (int f = 0; f < expert_ffn; ++f) {
-                float acc_g = 0.0f, acc_u = 0.0f;
+                float acc_g = 0.0f;
                 for (int i = 0; i < n_embd; ++i) {
-                    acc_g += mixed[t * n_embd + i] * w_gate[((size_t)i * expert_ffn + f) * n_experts + e];
-                    acc_u += mixed[t * n_embd + i] * w_up[((size_t)i * expert_ffn + f) * n_experts + e];
+                    acc_g += mixed[t * n_embd + i] * w_gate[(size_t)i * expert_ffn + f];
                 }
                 gate_out[f] = acc_g;
+            }
+
+            // up: [n_embd, expert_ffn] plane of ffn_up_exps — fetched AFTER
+            // gate_out is fully computed (gate plane pointer may be reused).
+            const float* w_up = weights_->get_expert_plane(prefix + ".ffn_up_exps.weight", e, p_r, p_c);
+            for (int f = 0; f < expert_ffn; ++f) {
+                float acc_u = 0.0f;
+                for (int i = 0; i < n_embd; ++i) {
+                    acc_u += mixed[t * n_embd + i] * w_up[(size_t)i * expert_ffn + f];
+                }
                 up_out[f] = acc_u;
             }
             kernels::silu(gate_out.data(), gate_out.data(), expert_ffn);
             for (int f = 0; f < expert_ffn; ++f) gate_out[f] *= up_out[f];
 
-            // down: expert_ffn -> n_embd
+            // down: [expert_ffn, n_embd] plane of ffn_down_exps [expert_ffn, n_embd, n_experts]
+            const float* w_down = weights_->get_expert_plane(prefix + ".ffn_down_exps.weight", e, p_r, p_c);
             for (int o = 0; o < n_embd; ++o) {
                 float acc = 0.0f;
                 for (int f = 0; f < expert_ffn; ++f) {
-                    acc += gate_out[f] * w_down[((size_t)f * n_embd + o) * n_experts + e];
+                    acc += gate_out[f] * w_down[(size_t)f * n_embd + o];
                 }
                 out[t * n_embd + o] += w * acc;
             }
