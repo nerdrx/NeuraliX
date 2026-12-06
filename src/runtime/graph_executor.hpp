@@ -52,6 +52,9 @@ public:
     // callers MUST fall back to the CPU path on false.
     virtual bool gemv(const float* x, const float* W, int K, int C,
                       float* out, int n_out, float scale) = 0;
+    // Stats for /metrics + diagnostics (defaults keep simple backends trivial).
+    virtual size_t cache_hits() const { return 0; }
+    virtual size_t cache_misses() const { return 0; }
 };
 
 class WeightProvider {
@@ -376,6 +379,17 @@ public:
     const ModelPlan& plan() const { return plan_; }
     const WeightProvider& weights() const { return *weights_; }
 
+    // M6.2: optional GPU compute backend (null = pure CPU, default). The
+    // logits-head GEMV routes through it when attached and when the call
+    // shape is offload-worthy (single token: n_out=vocab). Ownership stays
+    // with the caller (the serve tool); the executor never deletes it.
+    // NOTE: backend_ is a NON-const mutable pointer — gemv() writes `out`
+    // and legitimately needs non-const `this` (a const GemvBackend* would
+    // fail to compile: calling a non-const virtual through a const pointer
+    // discards qualifiers). The backend object is shared mutable state.
+    void set_gemv_backend(GemvBackend* b) const { backend_ = b; }
+    GemvBackend* gemv_backend() const { return backend_; }
+
     // Public for testing.
     bool embed(const int32_t* tokens, int n_tokens, float* emb) const;
 
@@ -408,6 +422,7 @@ private:
     mutable std::vector<float> ffn_scratch_;        // MoE intermediates
     mutable std::vector<float> attn_scratch_;       // attention qkv, state, etc.
     mutable std::vector<float> scratch_hc_;         // hc_mix scratch (hc_dim + low_rank + hc)
+    mutable GemvBackend* backend_ = nullptr;        // M6.2: null = CPU only
 
     // Per-block helpers.
     bool run_hc_mix(const float* res, const std::string& prefix,

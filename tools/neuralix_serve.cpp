@@ -14,6 +14,9 @@
 #include "runtime/gguf_weight_provider.hpp"
 #include "runtime/quant_cache.hpp"
 #include "runtime/graph_executor.hpp"
+#ifdef NEURALIX_WITH_HIP
+#include "runtime/hip_gemv_backend.hpp" // GPU build line only (hipcc)
+#endif
 #include "runtime/model_plan.hpp"
 #include "server/api_server.hpp"
 #include "server/bpe.hpp"
@@ -42,9 +45,13 @@ using namespace neuralix;
 // ---------------------------------------------------------------------------
 class RealBackend : public server::GenerationBackend {
 public:
+    // gpu_backend (optional, caller-owned): attached to the internal
+    // executor BEFORE construction-time generate() calls can race. Must
+    // outlive the backend.
     RealBackend(const std::string& gguf_path, size_t cache_bytes,
-                server::ServerStatus& status)
-        : status_(&status) {
+                server::ServerStatus& status,
+                runtime::GemvBackend* gpu_backend = nullptr)
+        : status_(&status), gemv_backend_(gpu_backend) {
         std::cout << "[serve] opening " << gguf_path << " (cache "
                   << (cache_bytes >> 20) << " MB)..." << std::endl;
         auto weights = runtime::GGUFWeightProvider::open(gguf_path, cache_bytes);
@@ -96,6 +103,14 @@ public:
                   << " tokens (eos=" << vocab_.eos_id << ")" << std::endl;
 
         gen_ = std::make_unique<server::Generator>(plan_, cache_);
+        // M6.2: optional GPU logits-head offload. Attached by the caller
+        // when built with the HIP backend (see --gpu flag path in main);
+        // plain CPU builds never attach and keep identical behavior.
+        if (gemv_backend_) {
+            gen_->set_gemv_backend(gemv_backend_);
+            std::cout << "[serve] GPU gemv backend attached (logits-head offload)"
+                      << std::endl;
+        }
 
         // Publish boot facts for the dashboard modules.
         status_->model_name = model_name();
@@ -217,6 +232,7 @@ private:
     server::ServerStatus* status_;                            // dashboard core
     std::atomic<uint64_t> cancel_token_seq_{0};              // M5.6 cancel tokens
     std::mutex gen_mtx_;                                     // M5.7 serialize model runs
+    runtime::GemvBackend* gemv_backend_ = nullptr;              // M6.2: caller-owned GPU offload
     std::shared_ptr<const runtime::WeightProvider> weights_; // keeps mmap alive
     std::shared_ptr<const runtime::WeightProvider> cache_;   // executor's provider
     runtime::ModelPlan plan_;
@@ -230,7 +246,7 @@ private:
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::cerr << "usage: neuralix-serve <model.gguf> [--port N] "
-                     "[--host H] [--cache-gb N] [--verbose]\n";
+                     "[--host H] [--cache-gb N] [--gpu-gb N] [--verbose]\n";
         return 2;
     }
     std::string gguf;
@@ -238,6 +254,7 @@ int main(int argc, char** argv) {
     opts.port = 8080;
     opts.verbose = false;
     size_t cache_bytes = 8ull << 30; // 8 GB dequant LRU (model is 33 GB)
+    size_t gpu_cap_gb = 0;           // 0 = CPU only; >0 attaches the HIP backend
 
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) {
@@ -248,11 +265,13 @@ int main(int argc, char** argv) {
             cache_bytes = static_cast<size_t>(std::atof(argv[++i])) * (1ull << 30);
         } else if (!strcmp(argv[i], "--workers") && i + 1 < argc) {
             opts.workers = std::atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--gpu-gb") && i + 1 < argc) {
+            gpu_cap_gb = static_cast<size_t>(std::atof(argv[++i]));
         } else if (!strcmp(argv[i], "--verbose")) {
             opts.verbose = true;
         } else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
             std::cout << "usage: neuralix-serve <model.gguf> [--port N] "
-                         "[--host H] [--cache-gb N] [--verbose]\n";
+                         "[--host H] [--cache-gb N] [--gpu-gb N] [--verbose]\n";
             return 0;
         } else {
             gguf = argv[i];
@@ -280,9 +299,30 @@ int main(int argc, char** argv) {
         registry.add(server::make_error_module(status));
         registry.add(server::make_info_module(status));
 
+        // M6.2: GPU logits-head offload — ONLY in the hipcc-built binary
+        // (NEURALIX_WITH_HIP define set by the GPU build line; the plain
+        // CMake build never defines it and keeps --gpu-gb a no-op with a
+        // warning). Caller-owned backend must outlive the server.
+        std::unique_ptr<runtime::GemvBackend> gpu_backend;
+#ifdef NEURALIX_WITH_HIP
+        if (gpu_cap_gb > 0) {
+            gpu_backend = std::make_unique<runtime::HipGemvBackend>(
+                gpu_cap_gb * (1ull << 30));
+            std::cout << "[serve] --gpu-gb " << gpu_cap_gb
+                      << ": HIP gemv backend attached (device-weight LRU)"
+                      << std::endl;
+        }
+#else
+        if (gpu_cap_gb > 0) {
+            std::cerr << "warning: --gpu-gb ignored (binary built without "
+                         "NEURALIX_WITH_HIP)\n";
+        }
+#endif
+
         // NOTE: RealBackend construction is heavy (vocab ~200 MB transient,
         // plan build, mmap). Done before the server thread starts.
-        auto backend = std::make_shared<RealBackend>(gguf, cache_bytes, status);
+        auto backend = std::make_shared<RealBackend>(
+            gguf, cache_bytes, status, gpu_backend.get());
         // CacheModule reads the live cache's atomics (registered after the
         // backend exists; the shared_ptr keeps it alive for the server).
         registry.add(server::make_cache_module(*backend->weight_cache()));

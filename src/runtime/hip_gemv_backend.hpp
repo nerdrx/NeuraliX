@@ -13,6 +13,7 @@
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <atomic>
 #include <vector>
 
 #include <hip/hip_runtime.h>
@@ -60,8 +61,8 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return cached_bytes_;
     }
-    size_t cache_hits() const { return hits_; }
-    size_t cache_misses() const { return misses_; }
+    size_t cache_hits() const override { return hits_.load(); }
+    size_t cache_misses() const override { return misses_.load(); }
 
     // Drop all device weights (e.g. provider reloaded the model file).
     void reset() {
@@ -145,7 +146,7 @@ private:
     std::unordered_map<const float*, Entry> cache_;
     std::vector<const float*> lru_;
     size_t cached_bytes_ = 0;
-    size_t hits_ = 0, misses_ = 0;
+    std::atomic<size_t> hits_ = 0, misses_ = 0;
 
     float* dX_ = nullptr; size_t capX_ = 0;
     float* dOut_ = nullptr; size_t capOut_ = 0;

@@ -615,11 +615,23 @@ bool GraphExecutor::run_final_mixer(const float* res, float* logits, int n_token
     // output: [n_embd, vocab] matmul. P0-b: parallel over vocab (disjoint
     // writes, bitwise-identical); 248K x 2048 MACs per token is the single
     // biggest GEMV in the model.
+    // M6.2: when a GPU backend is attached AND this is the decode shape
+    // (single token, n_out = vocab), route through it — 44x on the XTX
+    // (M6.1 bench). Multi-token prefill keeps the CPU path for now: the
+    // backend is GEMV-only and per-call x/out transfers would eat the win.
     size_t w_out_r, w_out_c; const float* w_out = fetch_matrix(*weights_, "output.weight", w_out_r, w_out_c);
-    for (int t = 0; t < n_tokens; ++t) {
-        parallel_gemv(mixed.data() + (size_t)t * plan_.n_embd, w_out,
-                      plan_.n_embd, plan_.vocab,
-                      logits + (size_t)t * plan_.vocab, plan_.vocab);
+    bool offloaded = false;
+    if (backend_ && n_tokens == 1) {
+        offloaded = backend_->gemv(mixed.data(), w_out, plan_.n_embd,
+                                   plan_.vocab, logits, plan_.vocab, 1.0f);
+        // false -> fall through to CPU (backend reported a device error).
+    }
+    if (!offloaded) {
+        for (int t = 0; t < n_tokens; ++t) {
+            parallel_gemv(mixed.data() + (size_t)t * plan_.n_embd, w_out,
+                          plan_.n_embd, plan_.vocab,
+                          logits + (size_t)t * plan_.vocab, plan_.vocab);
+        }
     }
 
     return true;

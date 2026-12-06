@@ -134,11 +134,123 @@ void test_determinism() {
     std::cout << "PASSED\n";
 }
 
+// M6.2: a backend that records calls and returns false => exercises the
+// executor's CPU fallback path (device-error contract).
+struct RecordingBackend : GemvBackend {
+    mutable size_t calls = 0;
+    mutable int last_n_out = -1;
+    bool gemv(const float*, const float*, int, int, float*, int n_out, float) override {
+        ++calls;
+        last_n_out = n_out;
+        return false; // force fallback
+    }
+    size_t cache_hits() const override { return 0; }
+    size_t cache_misses() const override { return 0; }
+};
+
+// A backend that computes the GEMV on the host (mul+add, same contract as
+// parallel_gemv) => logits must match the CPU path bitwise, proving the
+// offload routing is wired correctly end-to-end.
+struct HostGemvBackend : GemvBackend {
+    mutable size_t calls = 0;
+    bool gemv(const float* x, const float* W, int K, int C, float* out,
+              int n_out, float scale) override {
+        ++calls;
+        for (int o = 0; o < n_out; ++o) {
+            float acc = 0.0f;
+            for (int k = 0; k < K; ++k) acc += x[k] * W[(size_t)k * C + o];
+            out[o] = scale * acc;
+        }
+        return true;
+    }
+};
+
+void test_backend_routing() {
+    std::cout << "Test: gemv backend routing (fallback + offload)... ";
+    ModelPlan plan = make_tiny_plan();
+    auto weights = std::make_shared<SyntheticWeightProvider>(plan, 42);
+
+    // Baseline: no backend.
+    GraphExecutor exec0(plan, weights);
+    std::vector<int32_t> tokens = {3, 7};
+    std::vector<float> base(tokens.size() * plan.vocab);
+    if (!exec0.forward(tokens.data(), tokens.size(), base.data())) {
+        std::cout << "FAILED (baseline forward)\n";
+        return;
+    }
+    std::vector<float> single1(plan.vocab);
+    if (!exec0.forward(tokens.data() + 1, 1, single1.data())) {
+        std::cout << "FAILED (baseline single-token)\n";
+        return;
+    }
+
+    // Fallback backend: returns false => executor must produce identical
+    // logits via the CPU path, and must have TRIED the backend on the
+    // single-token call (routing fires for n_tokens == 1).
+    RecordingBackend rec;
+    GraphExecutor exec1(plan, weights);
+    exec1.set_gemv_backend(&rec);
+    std::vector<float> fb(tokens.size() * plan.vocab);
+    if (!exec1.forward(tokens.data(), tokens.size(), fb.data())) {
+        std::cout << "FAILED (fallback multi-token forward)\n";
+        return;
+    }
+    if (rec.calls != 0u) {
+        std::cout << "FAILED (backend called on multi-token prefill: " << rec.calls << ")\n";
+        return;
+    }
+    for (size_t i = 0; i < base.size(); ++i) {
+        if (fb[i] != base[i]) {
+            std::cout << "FAILED (fallback logits differ)\n";
+            return;
+        }
+    }
+    std::vector<float> fb1(plan.vocab);
+    if (!exec1.forward(tokens.data() + 1, 1, fb1.data())) {
+        std::cout << "FAILED (fallback single-token)\n";
+        return;
+    }
+    if (rec.calls != 1u || static_cast<size_t>(rec.last_n_out) != static_cast<size_t>(plan.vocab)) {
+        std::cout << "FAILED (single-token did not route to backend)\n";
+        return;
+    }
+    for (size_t i = 0; i < static_cast<size_t>(plan.vocab); ++i) {
+        if (fb1[i] != single1[i]) {
+            std::cout << "FAILED (fallback single-token logits differ)\n";
+            return;
+        }
+    }
+
+    // Offload backend: host-computed GEMV => bitwise-identical logits,
+    // backend called exactly once per single-token forward.
+    HostGemvBackend host;
+    GraphExecutor exec2(plan, weights);
+    exec2.set_gemv_backend(&host);
+    std::vector<float> off1(plan.vocab);
+    if (!exec2.forward(tokens.data() + 1, 1, off1.data())) {
+        std::cout << "FAILED (offload single-token)\n";
+        return;
+    }
+    if (host.calls != 1u) {
+        std::cout << "FAILED (offload backend calls=" << host.calls << ")\n";
+        return;
+    }
+    for (size_t i = 0; i < static_cast<size_t>(plan.vocab); ++i) {
+        if (off1[i] != single1[i]) {
+            std::cout << "FAILED (offload logits differ)\n";
+            return;
+        }
+    }
+
+    std::cout << "PASSED\n";
+}
+
 int main() {
     std::cout << "\n=== Graph Executor Unit Tests ===\n\n";
     test_embed();
     test_forward_minimal();
     test_determinism();
+    test_backend_routing();
     std::cout << "\n=== All tests PASSED ===\n\n";
     return 0;
 }

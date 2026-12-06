@@ -91,6 +91,12 @@ public:
 
     const runtime::ModelPlan& plan() const { return plan_; }
 
+    // M6.2: attach a GPU GEMV backend to the internal executor (null =
+    // detach). Caller-owned; must outlive the Generator.
+    void set_gemv_backend(runtime::GemvBackend* b) const {
+        exec_.set_gemv_backend(b);
+    }
+
 private:
     runtime::ModelPlan plan_;
     std::shared_ptr<const runtime::WeightProvider> weights_;
