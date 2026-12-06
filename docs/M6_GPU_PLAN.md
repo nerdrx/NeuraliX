@@ -66,6 +66,14 @@ All on gfx1100, FP32 accumulate, deterministic output order:
   double-owns the buffer — needs source-nulling move (skill updated).
 - M6.3: expert planes on GPU (dequant kernels) + hip_moe_gate_up_down
   + attach HipGemvBackend inside GraphExecutor for real forwards.
+- **M6.3 (1/3) DONE (cb6557e)**: GPU IQ4_XS/Q4_K block dequant, bitwise vs
+  CPU on synthetic + 131k real expert blocks.
+- **M6.3 (2/3) DONE (832b16d)**: fused MoE kernels over NATIVE interleaved
+  quant (layout fact: E==QK_K==256 => one block == all experts of one
+  (i,f) position). Single-lane decoders bitwise vs CPU; fused gate/up->silu
+  ->down verified vs CPU reference on real blk.0 full geometry (norm err
+  2.1e-06, deterministic). Remaining: (3/3) executor integration — route
+  run_moe_ffn through a quant-aware backend + the stateful KV/DeltaNet fix.
 - **M6.2b DONE (914fa18)**: executor routing (decode-shaped logits GEMV
   -> backend, false = CPU fallback) + `--gpu-gb` serve flag + real-model
   completion verified on port 8095 beside the live llama-server. Remaining
