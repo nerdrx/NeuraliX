@@ -66,6 +66,14 @@ All on gfx1100, FP32 accumulate, deterministic output order:
   double-owns the buffer — needs source-nulling move (skill updated).
 - M6.3: expert planes on GPU (dequant kernels) + hip_moe_gate_up_down
   + attach HipGemvBackend inside GraphExecutor for real forwards.
+- **M6.2b DONE (914fa18)**: executor routing (decode-shaped logits GEMV
+  -> backend, false = CPU fallback) + `--gpu-gb` serve flag + real-model
+  completion verified on port 8095 beside the live llama-server. Remaining
+  wall-time is O(n^2) CPU recompute + cache thrash — M6.3 scope.
+  Gotchas: non-const virtual needs non-const `this` (const-pointer call
+  is a real C++ error); hipcc/lld won't link a g++ archive — split
+  compile (hipcc) from link (g++ -lamdhip64); buffered requests outlive
+  their client's timeout (use stream:true for long generations).
 - M6.4: TTFT/TPS benchmark matrix (CPU-only / partial / full) + docs.
 
 ## Risks / gotchas
