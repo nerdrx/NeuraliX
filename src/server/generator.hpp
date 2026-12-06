@@ -14,12 +14,13 @@ namespace neuralix::server {
 
 // Autoregressive text generation on top of the CPU GraphExecutor.
 //
-// STATE MODEL (important): the executor is currently stateless — every
-// forward() recomputes the whole sequence (DeltaNet state is re-zeroed per
-// call, no KV cache). generate() therefore re-runs the full prefix each
-// step: correct, deterministic, O(n^2). Incremental decode with persistent
-// KV/recurrent state lands with the M6 GPU work; this loop's control flow
-// (stop conditions, sampling, streaming callback) is what carries over.
+// STATE MODEL: M6.4 — generate() prefills ONCE (GraphExecutor::prefill
+// builds a DecodeCache: causal k/v pools for the attention blocks + conv1d
+// sliding windows for the DeltaNet blocks), then appends each sampled
+// token with O(1) decode_cached(). Per-step logits match the stateless
+// full-recompute reference within 1-2 ULP (tests/test_kv_cache.cpp). The
+// control flow (stop conditions, sampling, streaming callback) is
+// unchanged from the old O(n^2) loop.
 struct GenerationConfig {
     int max_new_tokens = 64;
 

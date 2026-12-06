@@ -30,7 +30,6 @@ bool Generator::generate(const std::vector<int32_t>& prompt,
 
     std::vector<int32_t> seq = prompt;
     std::mt19937 rng(cfg.sampling.seed); // per-call: no state leaks between runs
-    std::vector<float> logits;           // reused across steps
 
     bool stopped = false;
     // M5.6: prefill phase signal + cancel check before any work.
@@ -40,18 +39,23 @@ bool Generator::generate(const std::vector<int32_t>& prompt,
         if (result_out) *result_out = res;
         return true;
     }
+
+    // M6.4: prefill ONCE (builds the DecodeCache + first-position logits),
+    // then O(1) decode_cached per token. Replaces the old O(n^2)
+    // full-prefix recompute; per-step logits match the reference within
+    // 1-2 ULP (see tests/test_kv_cache.cpp).
+    std::vector<float> logits(vocab);
+    runtime::DecodeCache cache;
+    if (!exec_.prefill(prompt.data(), static_cast<int>(prompt.size()),
+                       logits.data(), cache)) {
+        return false;
+    }
+    res.forward_calls = 1;
+
     for (int step = 0; step < cfg.max_new_tokens && !stopped; ++step) {
-        // Stateless executor: recompute the full prefix (O(n^2) baseline;
-        // incremental KV/recurrent state is M6 work).
-        logits.resize(seq.size() * vocab);
-        if (!exec_.forward(seq.data(), static_cast<int>(seq.size()),
-                           logits.data())) {
-            return false;
-        }
-
-        // Next-token distribution = logits at the LAST position.
-        const float* last = logits.data() + (seq.size() - 1) * vocab;
-
+        // Sample from the logits of the position AFTER the last emitted
+        // token (prefill produced position |prompt|-1; each decode_cached
+        // advances one position).
         SamplingParams sp = cfg.sampling;
         if (cfg.repeat_window > 0 && sp.repetition_penalty != 1.0f) {
             const size_t w = std::min(static_cast<size_t>(cfg.repeat_window),
@@ -59,12 +63,12 @@ bool Generator::generate(const std::vector<int32_t>& prompt,
             sp.repeat_tokens.assign(seq.end() - static_cast<long>(w), seq.end());
         }
 
-        const int32_t tok = sample_token(last, vocab, sp, rng);
+        const int32_t tok = sample_token(logits.data(), vocab, sp, rng);
 
         res.generated.push_back(tok);
         res.tokens.push_back(tok);
         seq.push_back(tok);
-        res.forward_calls = step + 1;
+        res.forward_calls = step + 1; // prefill + step decodes so far
         if (on_token) on_token(tok);
 
         // M5.6: decode progress + cancel check at the token boundary.
@@ -81,6 +85,14 @@ bool Generator::generate(const std::vector<int32_t>& prompt,
                 res.finish = FinishReason::StopToken;
                 stopped = true;
                 break;
+            }
+        }
+
+        // Advance the cache for the NEXT step (skipped when stopping —
+        // matches the old loop, which only forwarded when continuing).
+        if (!stopped) {
+            if (!exec_.decode_cached(tok, cache, logits.data())) {
+                return false;
             }
         }
     }
