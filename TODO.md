@@ -253,14 +253,15 @@
 
 ---
 
-### 5.6 Live Status Dashboard ✅ (commits 356cb74 plan, bd7bb92+98566ed impl)
+### 5.6 Live Status Dashboard ✅ (commits 356cb74 plan, bd7bb92+98566ed impl; c74af31 M5.8 fix+verbose)
 - [x] Modular `StatusModule`/`StatusRegistry` architecture — every panel is a pluggable module (JSON + HTML fragments); M6 GPU/speculative panels slot in without server changes
 - [x] `GET /status` (aggregated module JSON) + `GET /` (dependency-free dark-themed dashboard, 1.5s poll, graceful no-JS degradation)
 - [x] Modules: request (phase/tokens/tok-s, **honest ETA** — null until a real rate exists), cache (pool fill, hits/misses/evictions), system (RSS/uptime), history ring (20), throughput sparkline, errors ring (10), info (git-describe version)
 - [x] Client-cancel: SSE write failure -> `request_cancel()` -> ProgressHook aborts within one token (`finish=abort`)
 - [x] Generator `ProgressHook` (prefill once, decode per token); quant-cache stats counters -> atomics
 - [x] `tests/test_status.cpp`: registry merge + broken-module tolerance, ETA honesty, ring caps, hook order + cancel
-- [x] Live-verified on port 8093 with the real model: all 7 modules render, exact byte counts, 24/24 ctest, zero warnings
+- [x] **M5.8 renderer-registration fix (user-reported)**: shell initialized `window.__nx` AFTER module fragments → every renderer threw at parse time → panels stuck on placeholders (only server-rendered Build card showed data). Init moved to `<head>`; regression test encodes browser execution order. Lesson: "live-verified" must confirm data *populates*, not markup existence.
+- [x] **M5.8 verbose request log (llama-swap style)**: RequestRecord gains at_ms/source(peer ip:port via getpeername)/task/prefill_sec/decode_sec; log panel columns ID·Time·Source·Task·Status·Prompt·Gen·Prefill·Decode·Dur; Server panel gains cumulative prompt-vs-generated counters. No fake "cached" column — prefix cache lands with M6.
 - [ ] Polish: auth, batch display (needs M6 worker pool), dashboard-over-SSE push
 
 **Acceptance Criteria**:
@@ -346,7 +347,7 @@
 | M2: Memory Tier | 🟡 Core Complete | 4/4 suites | Allocators + expert cache + engram streamer verified (incl. real-table e2e); DMA/CPU-pool deferred to M3 |
 | M3: Core Kernels | 🟡 CPU refs complete | 10/10 suites | Dequant bit-exact vs llama.cpp (9/9); MoE router + norms + DeltaNet + IMROPE RoPE + FSA/lightning-indexer verified (transcribed from llama.cpp ops.cpp/qwen4exp.cpp); HIP GPU ports pending (M6 gate) |
 | M4: Runtime | 🟡 4.1 CPU verified | 14/14 suites | model_plan + hc_cpu + graph executor + REAL-weight 41-block forward verified; FSA-in-executor + 4.2-4.5 at M6 gate |
-| M5: Serving | ✅ Layer complete + dashboard | 24/24 suites | 5.0-5.5 complete; 5.6 live status dashboard (modular, cancel-on-disconnect, honest ETA); first real completion still in flight (CPU stateless)
+| M5: Serving | ✅ Layer complete + dashboard | 24/24 suites | 5.0-5.5 complete; 5.6 dashboard + M5.8 renderer fix & verbose request log (llama-swap style); first real completion in flight (CPU stateless)
 | M6: Integration | ⚪ Not Started | 0/4 | Requires GPU unlock |
 
 ---
