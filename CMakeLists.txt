@@ -87,6 +87,11 @@ target_include_directories(neuralix_core PUBLIC
 enable_testing()
 
 file(GLOB TEST_SOURCES "tests/*.cpp")
+# M6: HIP tests build with hipcc directly (see tests/*.md notes in commit
+# messages); the CPU CMake build has no HIP toolchain — exclude them.
+list(FILTER TEST_SOURCES EXCLUDE REGEX "test_hip_gemv.cpp$")
+list(FILTER TEST_SOURCES EXCLUDE REGEX "test_gpu_gemv_backend.cpp$")
+list(FILTER TEST_SOURCES EXCLUDE REGEX "bench_hip_gemv.cpp$")
 
 foreach(test_source ${TEST_SOURCES})
     get_filename_component(test_name ${test_source} NAME_WE)

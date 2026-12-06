@@ -34,6 +34,26 @@ struct HCParams; // fwd decl
 // The executor calls get_tensor(name) -> float* (const), row-major.
 // Throws std::runtime_error on missing tensor (no silent zeros).
 
+// M6.2: compute-backend hook. The executor routes selected GEMVs through a
+// backend when one is attached (GPU build line supplies it; the plain CPU
+// build leaves it null and keeps today's behavior bit-for-bit). The
+// interface is deliberately GEMV-only: M6.2 offloads single-token GEMVs
+// (decode path); batched/fused kernels arrive with M6.3.
+//
+// CONTRACT: backends must be safe to call concurrently with other backend
+// calls (the executor itself is single-threaded, but the serving path may
+// attach a shared backend). Implementations own their device memory.
+class GemvBackend {
+public:
+    virtual ~GemvBackend() = default;
+    // out[o] = scale * sum_k x[k] * W[k*C + o]; W row-major [K, C].
+    // Synchronous: returns only after `out` is fully written (host-visible).
+    // Returns false on any failure (null pointers, shape, device error);
+    // callers MUST fall back to the CPU path on false.
+    virtual bool gemv(const float* x, const float* W, int K, int C,
+                      float* out, int n_out, float scale) = 0;
+};
+
 class WeightProvider {
 public:
     virtual ~WeightProvider() = default;
