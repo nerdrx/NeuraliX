@@ -504,36 +504,42 @@ bool GraphExecutor::run_moe_ffn(int il, const float* mixed, float* out, int n_to
 
         // Expert GEMMs (simplified: for each selected expert, run gate/up -> silu -> down).
         // M5.9 P0-a: planes fetched from the bounded plane cache (never full
-        // 1 GB FP32 stacks). P0-a4: ALL experts for a token are fetched in
-        // ONE grouped provider call — cache-backed providers decode the union
-        // of missing planes in a single parallel scan of the quant blocks
-        // (8 experts = 1 pass over ~145MB instead of 8), and the returned
-        // pointer set is consumed before the next fetch (contract).
+        // 1 GB FP32 stacks). P0-a4: per-tensor GROUPED fetch — one call
+        // decodes all 8 routed experts' planes in a single parallel scan.
+        // POINTER LIFETIME (why fetch->consume->fetch, NOT fetch-all-3):
+        // plane-cache misses evict LRU entries, invalidating earlier
+        // pointers. Each grouped call's pointers are therefore fully
+        // consumed before the next call's fetch (holding p_gate/p_up/p_down
+        // simultaneously segfaulted the real-model bench — dangling plane
+        // pointers after eviction). Within one call the returned set is
+        // harvested after all inserts, and fresh inserts are MRU (survive
+        // that call's own eviction at the 2 GB cap).
         std::vector<int> sel_e(sel_idx.begin(), sel_idx.end());
+
+        // Stage 1: gate planes for ALL experts, consumed immediately.
         std::vector<const float*> p_gate = weights_->get_expert_planes(prefix + ".ffn_gate_exps.weight", sel_e);
+        std::vector<std::vector<float>> g_act(expert_used, std::vector<float>(expert_ffn));
+        for (int s = 0; s < expert_used; ++s) {
+            parallel_gemv(mixed + (size_t)t * n_embd, p_gate[s], expert_ffn,
+                          g_act[s].data(), expert_ffn);
+        }
+
+        // Stage 2: up planes, fused with silu(gate)*up into g_act.
         std::vector<const float*> p_up = weights_->get_expert_planes(prefix + ".ffn_up_exps.weight", sel_e);
+        std::vector<float> up_out(expert_ffn);
+        for (int s = 0; s < expert_used; ++s) {
+            parallel_gemv(mixed + (size_t)t * n_embd, p_up[s], expert_ffn,
+                          up_out.data(), expert_ffn);
+            kernels::silu(g_act[s].data(), g_act[s].data(), expert_ffn);
+            for (int f = 0; f < expert_ffn; ++f) g_act[s][f] *= up_out[f];
+        }
+
+        // Stage 3: down planes, accumulate into the pre-zeroed out
+        // (sequential experts, disjoint o slices per gemv -> deterministic).
         std::vector<const float*> p_down = weights_->get_expert_planes(prefix + ".ffn_down_exps.weight", sel_e);
         for (int s = 0; s < expert_used; ++s) {
-            const float w = sel_w[s];
-
-            // gate: [n_embd, expert_ffn] plane of ffn_gate_exps [n_embd, expert_ffn, n_experts]
-            const float* w_gate = p_gate[s];
-            std::vector<float> gate_out(expert_ffn), up_out(expert_ffn);
-            parallel_gemv(mixed + (size_t)t * n_embd, w_gate, expert_ffn,
-                          gate_out.data(), expert_ffn);
-
-            const float* w_up = p_up[s];
-            parallel_gemv(mixed + (size_t)t * n_embd, w_up, expert_ffn,
-                          up_out.data(), expert_ffn);
-            kernels::silu(gate_out.data(), gate_out.data(), expert_ffn);
-            for (int f = 0; f < expert_ffn; ++f) gate_out[f] *= up_out[f];
-
-            // down: [expert_ffn, n_embd] plane of ffn_down_exps [expert_ffn, n_embd, n_experts]
-            // accumulate=true into the pre-zeroed out (experts run SEQUENTIALLY,
-            // each call writes disjoint o slices -> deterministic).
-            const float* w_down = p_down[s];
-            parallel_gemv(gate_out.data(), w_down, n_embd,
-                          out + (size_t)t * n_embd, n_embd, w, /*accumulate=*/true);
+            parallel_gemv(g_act[s].data(), p_down[s], n_embd,
+                          out + (size_t)t * n_embd, n_embd, sel_w[s], /*accumulate=*/true);
         }
     }
 
