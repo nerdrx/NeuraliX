@@ -32,6 +32,13 @@ public:
     virtual int32_t eos_id() const = 0;
     virtual std::string model_name() const = 0;
     virtual uint32_t vocab_size() const = 0;
+
+    // M5.6: client-cancel channel. The SSE handler calls request_cancel()
+    // when a chunk write fails (client gone); the backend surfaces it to
+    // the generator's ProgressHook, which aborts within one token.
+    // Default no-op for test backends.
+    virtual void request_cancel() {}
+    virtual void clear_cancel() {}
 };
 
 // Process-wide telemetry (served at GET /metrics).

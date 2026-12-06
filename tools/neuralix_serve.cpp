@@ -19,6 +19,8 @@
 #include "server/bpe.hpp"
 #include "server/generator.hpp"
 #include "server/http_server.hpp"
+#include "server/status.hpp"
+#include "server/status_modules.hpp"
 #include "server/tokenizer.hpp"
 
 #include <atomic>
@@ -39,7 +41,9 @@ using namespace neuralix;
 // ---------------------------------------------------------------------------
 class RealBackend : public server::GenerationBackend {
 public:
-    RealBackend(const std::string& gguf_path, size_t cache_bytes) {
+    RealBackend(const std::string& gguf_path, size_t cache_bytes,
+                server::ServerStatus& status)
+        : status_(&status) {
         std::cout << "[serve] opening " << gguf_path << " (cache "
                   << (cache_bytes >> 20) << " MB)..." << std::endl;
         auto weights = runtime::GGUFWeightProvider::open(gguf_path, cache_bytes);
@@ -91,13 +95,75 @@ public:
                   << " tokens (eos=" << vocab_.eos_id << ")" << std::endl;
 
         gen_ = std::make_unique<server::Generator>(plan_, cache_);
+
+        // Publish boot facts for the dashboard modules.
+        status_->model_name = model_name();
+        status_->model_path = gguf_path;
+        status_->cache_big_cap = big_cap;
+        status_->cache_small_cap = small_cap;
     }
 
     bool generate(const std::vector<int32_t>& prompt,
                   const server::GenerationConfig& cfg,
                   const std::function<void(int32_t)>& on_token,
                   server::GenerationResult* out) override {
-        return gen_->generate(prompt, cfg, on_token, out);
+        // M5.6: fill live request state, then generate with a progress hook
+        // that publishes decode progress and observes client-cancel.
+        server::RequestState& rq = status_->req;
+        const uint64_t rid = rq.id.fetch_add(1) + 1;
+        rq.prompt_tokens.store(prompt.size());
+        rq.tokens_done.store(0);
+        rq.tokens_requested.store(static_cast<uint64_t>(cfg.max_new_tokens));
+        rq.tok_per_sec.store(0.0);
+        rq.cancel_requested.store(false);
+        rq.start = std::chrono::steady_clock::now();
+        rq.phase.store(static_cast<int>(server::RequestPhase::Prefill));
+        status_->requests_total.fetch_add(1, std::memory_order_relaxed);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        auto hook = [this, &rq, t0](server::RequestPhase phase, uint64_t done,
+                                    uint64_t) -> bool {
+            rq.phase.store(static_cast<int>(phase));
+            rq.tokens_done.store(done);
+            if (phase == server::RequestPhase::Decode && done > 0) {
+                const double el = std::chrono::duration<double>(
+                                      std::chrono::steady_clock::now() - t0)
+                                      .count();
+                if (el > 0.0) rq.tok_per_sec.store(static_cast<double>(done) / el);
+            }
+            // Client-cancel channel: SSE write failures set the flag.
+            return !rq.cancel_requested.load();
+        };
+
+        server::GenerationResult local;
+        server::GenerationResult& res = out ? *out : local;
+        const bool ok = gen_->generate(prompt, cfg, on_token, &res, hook);
+
+        // Record the finished request (history ring + counters).
+        const double lat = std::chrono::duration<double>(
+                               std::chrono::steady_clock::now() - t0)
+                               .count();
+        server::RequestRecord rec;
+        rec.id = rid;
+        rec.prompt_tokens = prompt.size();
+        rec.completion_tokens = res.generated.size();
+        rec.latency_sec = lat;
+        rec.tok_per_sec = lat > 0 ? static_cast<double>(res.generated.size()) / lat : 0.0;
+        rec.finish = res.finish == server::FinishReason::StopToken
+                         ? "stop"
+                         : res.finish == server::FinishReason::Aborted ? "abort" : "length";
+        status_->record_request(rec);
+        rq.phase.store(static_cast<int>(server::RequestPhase::Idle));
+        return ok;
+    }
+
+    void request_cancel() override { status_->req.cancel_requested.store(true); }
+    void clear_cancel() override { status_->req.cancel_requested.store(false); }
+
+    // Live dequant cache (for the dashboard CacheModule, registered after
+    // construction — the cache outlives RealBackend via shared_ptr).
+    const runtime::QuantDequantCache* weight_cache() const {
+        return static_cast<const runtime::QuantDequantCache*>(cache_.get());
     }
     std::vector<uint32_t> encode(const std::string& text) const override {
         return tok_.encode(text);
@@ -114,6 +180,7 @@ public:
     }
 
 private:
+    server::ServerStatus* status_;                            // dashboard core
     std::shared_ptr<const runtime::WeightProvider> weights_; // keeps mmap alive
     std::shared_ptr<const runtime::WeightProvider> cache_;   // executor's provider
     runtime::ModelPlan plan_;
@@ -164,12 +231,44 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, [](int) { g_stop = 1; });
 
     try {
+        // M5.6: dashboard state + module registry (before the backend so
+        // RealBackend can publish boot facts into it).
+        server::ServerStatus status;
+        server::StatusRegistry registry;
+        registry.add(server::make_request_module(status));
+        registry.add(server::make_system_module(status));
+        registry.add(server::make_history_module(status));
+        registry.add(server::make_throughput_module(status));
+        registry.add(server::make_error_module(status));
+        registry.add(server::make_info_module(status));
+
         // NOTE: RealBackend construction is heavy (vocab ~200 MB transient,
         // plan build, mmap). Done before the server thread starts.
-        auto backend = std::make_shared<RealBackend>(gguf, cache_bytes);
+        auto backend = std::make_shared<RealBackend>(gguf, cache_bytes, status);
+        // CacheModule reads the live cache's atomics (registered after the
+        // backend exists; the shared_ptr keeps it alive for the server).
+        registry.add(server::make_cache_module(*backend->weight_cache()));
         server::HttpServer http;
         server::Metrics metrics;
         server::register_api_routes(http, backend, metrics);
+
+        // GET /status — aggregated module JSON (machines).
+        http.route("GET", "/status",
+                   [&registry](const server::HttpRequest&, server::HttpResponse& res,
+                               server::SseStream&) {
+                       registry.poll_all();
+                       res.set("content-type", "application/json");
+                       res.body = registry.json_all();
+                       return 200;
+                   });
+        // GET / — the dashboard page itself (humans).
+        http.route("GET", "/",
+                   [&registry](const server::HttpRequest&, server::HttpResponse& res,
+                               server::SseStream&) {
+                       res.set("content-type", "text/html; charset=utf-8");
+                       res.body = registry.html_all();
+                       return 200;
+                   });
         if (!http.listen(opts)) {
             std::cerr << "error: listen failed on port " << opts.port << "\n";
             return 1;

@@ -12,7 +12,8 @@ Generator::Generator(const runtime::ModelPlan& plan,
 bool Generator::generate(const std::vector<int32_t>& prompt,
                          const GenerationConfig& cfg,
                          const std::function<void(int32_t)>& on_token,
-                         GenerationResult* result_out) const {
+                         GenerationResult* result_out,
+                         const ProgressHook& hook) const {
     if (prompt.empty() || cfg.max_new_tokens <= 0) return false;
 
     const size_t vocab = static_cast<size_t>(plan_.vocab);
@@ -32,6 +33,13 @@ bool Generator::generate(const std::vector<int32_t>& prompt,
     std::vector<float> logits;           // reused across steps
 
     bool stopped = false;
+    // M5.6: prefill phase signal + cancel check before any work.
+    if (hook && !hook(RequestPhase::Prefill, 0,
+                      static_cast<uint64_t>(cfg.max_new_tokens))) {
+        res.finish = FinishReason::Aborted;
+        if (result_out) *result_out = res;
+        return true;
+    }
     for (int step = 0; step < cfg.max_new_tokens && !stopped; ++step) {
         // Stateless executor: recompute the full prefix (O(n^2) baseline;
         // incremental KV/recurrent state is M6 work).
@@ -58,6 +66,15 @@ bool Generator::generate(const std::vector<int32_t>& prompt,
         seq.push_back(tok);
         res.forward_calls = step + 1;
         if (on_token) on_token(tok);
+
+        // M5.6: decode progress + cancel check at the token boundary.
+        if (hook && !hook(RequestPhase::Decode,
+                          static_cast<uint64_t>(res.generated.size()),
+                          static_cast<uint64_t>(cfg.max_new_tokens))) {
+            res.finish = FinishReason::Aborted;
+            stopped = true;
+            break;
+        }
 
         for (int32_t s : cfg.stop_tokens) {
             if (tok == s) {

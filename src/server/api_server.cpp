@@ -29,7 +29,12 @@ std::vector<uint32_t> to_u32(const std::vector<int32_t>& v) {
 }
 
 std::string finish_reason_of(FinishReason r) {
-    return (r == FinishReason::StopToken) ? "stop" : "length";
+    switch (r) {
+        case FinishReason::StopToken: return "stop";
+        case FinishReason::Aborted: return "abort";
+        case FinishReason::MaxTokens: break;
+    }
+    return "length";
 }
 
 // ---- chat/completions request parsing -------------------------------------
@@ -338,11 +343,17 @@ void register_api_routes(HttpServer& server,
                      StreamParser parser;
                      parser.on_content = [&](const std::string& s) {
                          if (s.empty()) return;
-                         sse.write_event(chat_chunk_json(id, model, created, s, nullptr));
+                         // Write failure = client gone: ask for cancel so the
+                         // generator stops within one token (M5.6).
+                         if (!sse.write_event(chat_chunk_json(id, model, created, s, nullptr))) {
+                             backend->request_cancel();
+                         }
                      };
                      parser.on_reasoning = [&](const std::string& s) {
                          if (s.empty()) return;
-                         sse.write_event(chat_chunk_json(id, model, created, s, nullptr));
+                         if (!sse.write_event(chat_chunk_json(id, model, created, s, nullptr))) {
+                             backend->request_cancel();
+                         }
                      };
                      GenerationResult gen;
                      bool ok = backend->generate(

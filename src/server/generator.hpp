@@ -2,6 +2,7 @@
 
 #include "runtime/graph_executor.hpp"
 #include "server/sampler.hpp"
+#include "server/status.hpp" // ProgressHook (M5.6)
 
 #include <cstdint>
 #include <functional>
@@ -38,6 +39,7 @@ struct GenerationConfig {
 enum class FinishReason : uint8_t {
     MaxTokens = 0, // hit max_new_tokens
     StopToken = 1, // a stop token was sampled
+    Aborted = 2,   // progress hook returned false (client cancel, M5.6)
 };
 
 struct GenerationResult {
@@ -61,12 +63,18 @@ public:
     // the sampler RNG is seeded per call from sampling.seed and never
     // leaks between calls.
     //
+    // `hook` (optional, M5.6 dashboard): fired with Prefill before the
+    // first forward and with Decode after each sampled token, carrying
+    // (phase, tokens_done, tokens_total). If the hook returns false,
+    // generation stops early and finish=Aborted (client-cancel path).
+    //
     // Returns false only on executor failure (bad tokens / missing weights);
     // stop conditions are normal results, not errors.
     bool generate(const std::vector<int32_t>& prompt,
                   const GenerationConfig& cfg,
                   const std::function<void(int32_t)>& on_token = nullptr,
-                  GenerationResult* result_out = nullptr) const;
+                  GenerationResult* result_out = nullptr,
+                  const ProgressHook& hook = nullptr) const;
 
     const runtime::ModelPlan& plan() const { return plan_; }
 

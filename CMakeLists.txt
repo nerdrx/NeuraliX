@@ -1,6 +1,19 @@
 cmake_minimum_required(VERSION 3.20)
 project(NeuraliX VERSION 0.1.0 LANGUAGES CXX)
 
+# Build identity for the M5.6 dashboard InfoModule (falls back to the
+# project version when not in a git checkout).
+execute_process(
+    COMMAND git describe --tags --always --dirty
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    OUTPUT_VARIABLE NEURALIX_GIT_VERSION
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+if(NOT NEURALIX_GIT_VERSION)
+    set(NEURALIX_GIT_VERSION "${PROJECT_VERSION}")
+endif()
+add_compile_definitions(NEURALIX_VERSION="${NEURALIX_GIT_VERSION}")
+
 # C++20 standard
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
