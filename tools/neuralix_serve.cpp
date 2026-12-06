@@ -11,6 +11,7 @@
 //
 // NOTE: generation is O(n^2) — the executor is stateless (no KV cache yet);
 // incremental decode lands with M6. Single-threaded: one request at a time.
+#include <chrono>
 #include "runtime/gguf_weight_provider.hpp"
 #include "runtime/quant_cache.hpp"
 #include "runtime/graph_executor.hpp"
@@ -52,9 +53,20 @@ public:
                 server::ServerStatus& status,
                 runtime::GemvBackend* gpu_backend = nullptr)
         : status_(&status), gemv_backend_(gpu_backend) {
+        // M6.5: boot-phase timing — load speed is a benchmark target
+        // (llama.cpp: ~10 s). Print each phase so the slow one is named.
+        auto t0 = std::chrono::steady_clock::now();
+        auto lap = [&](const char* phase) {
+            auto now = std::chrono::steady_clock::now();
+            double ms = std::chrono::duration<double, std::milli>(now - t0).count();
+            std::cout << "[serve] boot: " << phase << " @" << (int)ms << "ms"
+                      << std::endl;
+            t0 = now;
+        };
         std::cout << "[serve] opening " << gguf_path << " (cache "
                   << (cache_bytes >> 20) << " MB)..." << std::endl;
         auto weights = runtime::GGUFWeightProvider::open(gguf_path, cache_bytes);
+        lap("mmap open");
         runtime::GGUFWeightProvider* weights_raw = weights.get(); // file() after move
 
         // Plan from the real tensor inventory.
@@ -71,6 +83,7 @@ public:
         if (!plan_.valid()) {
             throw std::runtime_error("model plan invalid for " + gguf_path);
         }
+        lap("plan build");
         std::cout << "[serve] plan ok: " << plan_.pattern() << " ("
                   << plan_.n_layers << " blocks, vocab " << plan_.vocab << ")"
                   << std::endl;
@@ -96,9 +109,11 @@ public:
             }
             std::cout << "[serve] cache self-check ok (big=" << (big_cap >> 20)
                       << " MB, small=" << (small_cap >> 20) << " MB)" << std::endl;
+            lap("cache self-check");
         }
 
         vocab_ = server::load_vocab_from_gguf(gguf_path);
+        lap("vocab load");
         std::cout << "[serve] vocab loaded: " << vocab_.tokens.size()
                   << " tokens (eos=" << vocab_.eos_id << ")" << std::endl;
 
