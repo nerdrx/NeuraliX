@@ -521,6 +521,38 @@ bool GraphExecutor::run_moe_ffn(int il, const float* mixed, float* out, int n_to
         // that call's own eviction at the 2 GB cap).
         std::vector<int> sel_e(sel_idx.begin(), sel_idx.end());
 
+        // M6.3: backend hook — when a quant-aware backend is attached and the
+        // provider exposes the raw interleaved-quant spans, run the fused
+        // native-quant MoE for THIS token (works for prefill and decode; the
+        // hook is per-token inside the loop). false -> CPU expert-plane path
+        // below, unchanged.
+        if (backend_) {
+            auto g_raw = weights_->get_tensor_raw(prefix + ".ffn_gate_exps.weight");
+            auto u_raw = weights_->get_tensor_raw(prefix + ".ffn_up_exps.weight");
+            auto d_raw = weights_->get_tensor_raw(prefix + ".ffn_down_exps.weight");
+            const size_t need_gu = (size_t)n_embd * expert_ffn * 136; // IQ4_XS
+            const size_t need_d = (size_t)expert_ffn * n_embd * 144;  // Q4_K
+            if (g_raw.size() >= need_gu && u_raw.size() >= need_gu &&
+                d_raw.size() >= need_d) {
+                GemvBackend::MoeFfnInput in;
+                in.x = mixed + (size_t)t * n_embd;
+                in.gate_q = g_raw.data();
+                in.up_q = u_raw.data();
+                in.down_q = d_raw.data();
+                in.sel_experts = sel_e.data();
+                in.sel_w = sel_w.data();
+                in.n_embd = n_embd;
+                in.ffn = expert_ffn;
+                in.K = expert_used;
+                in.out = out + (size_t)t * n_embd;
+                if (backend_->moe_ffn(in)) continue; // token done, skip CPU stages
+                // Backend failed: it may have partially written `out` — the
+                // CPU down-stage ACCUMULATES, so re-zero this token's row.
+                std::fill(out + (size_t)t * n_embd,
+                          out + (size_t)t * n_embd + n_embd, 0.0f);
+            }
+        }
+
         // Stage 1: gate planes for ALL experts, consumed immediately.
         std::vector<const float*> p_gate = weights_->get_expert_planes(prefix + ".ffn_gate_exps.weight", sel_e);
         std::vector<std::vector<float>> g_act(expert_used, std::vector<float>(expert_ffn));
@@ -615,16 +647,29 @@ bool GraphExecutor::run_final_mixer(const float* res, float* logits, int n_token
     // output: [n_embd, vocab] matmul. P0-b: parallel over vocab (disjoint
     // writes, bitwise-identical); 248K x 2048 MACs per token is the single
     // biggest GEMV in the model.
-    // M6.2: when a GPU backend is attached AND this is the decode shape
-    // (single token, n_out = vocab), route through it — 44x on the XTX
-    // (M6.1 bench). Multi-token prefill keeps the CPU path for now: the
-    // backend is GEMV-only and per-call x/out transfers would eat the win.
+    // M6.2: route the logits GEMV (248K x 2048, the single biggest GEMV in
+    // the model) through the attached GPU backend when present — 44x on the
+    // XTX (M6.1 bench). M6.3: per-token (the serving path always sends the
+    // full sequence; see the routing note below).
     size_t w_out_r, w_out_c; const float* w_out = fetch_matrix(*weights_, "output.weight", w_out_r, w_out_c);
+    // M6.3 FIX: the old gate (n_tokens == 1) never fired in serving — the
+    // generator re-runs the FULL sequence every step (stateless O(n^2), M6
+    // KV-cache work), so n_tokens > 1 always. Route per token instead; the
+    // backend device-caches W (2 GB FP32) so repeat calls are cheap. On any
+    // failure the CPU loop below rewrites every row, so partial backend
+    // writes are harmless.
     bool offloaded = false;
-    if (backend_ && n_tokens == 1) {
-        offloaded = backend_->gemv(mixed.data(), w_out, plan_.n_embd,
-                                   plan_.vocab, logits, plan_.vocab, 1.0f);
-        // false -> fall through to CPU (backend reported a device error).
+    if (backend_) {
+        offloaded = true;
+        for (int t = 0; t < n_tokens; ++t) {
+            if (!backend_->gemv(mixed.data() + (size_t)t * plan_.n_embd, w_out,
+                                plan_.n_embd, plan_.vocab,
+                                logits + (size_t)t * plan_.vocab, plan_.vocab,
+                                1.0f)) {
+                offloaded = false;
+                break;
+            }
+        }
     }
     if (!offloaded) {
         for (int t = 0; t < n_tokens; ++t) {

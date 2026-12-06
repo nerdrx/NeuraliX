@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <span>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -55,11 +56,47 @@ public:
     // Stats for /metrics + diagnostics (defaults keep simple backends trivial).
     virtual size_t cache_hits() const { return 0; }
     virtual size_t cache_misses() const { return 0; }
+
+    // ------------------------------------------------------------------
+    // M6.3: fused MoE expert FFN hook (single token). Backends that can run
+    // the FFN directly on the NATIVE interleaved quantized expert tensors
+    // override this; the default false keeps the CPU expert-plane path.
+    //
+    // LAYOUT CONTRACT: gate_q/up_q are IQ4_XS stacks [n_embd, ffn, E] with
+    // one 256-weight block per (i,f) position (block p = i*ffn+f; the 256
+    // dequantized floats are expert weights 0..E-1 — verified on the real
+    // 33 GB GGUF, E == QK_K == 256). down_q is Q4_K [ffn, n_embd, E] with
+    // block p = f*n_embd+o. See kernels/gpu/hip_moe.hpp.
+    //
+    // out is written (not accumulated) by backends; false on any failure
+    // means "run the CPU path instead for this token".
+    // ------------------------------------------------------------------
+    struct MoeFfnInput {
+        const float* x;         // [n_embd] one token, FP32 host
+        const uint8_t* gate_q;  // IQ4_XS blocks, 136 B each
+        const uint8_t* up_q;    // IQ4_XS blocks
+        const uint8_t* down_q;  // Q4_K blocks, 144 B each
+        const int* sel_experts; // [K] selected expert ids
+        const float* sel_w;     // [K] renormalized router weights
+        int n_embd;
+        int ffn;
+        int K;
+        float* out;             // [n_embd] host, written
+    };
+    virtual bool moe_ffn(const MoeFfnInput& in) { (void)in; return false; }
 };
 
 class WeightProvider {
 public:
     virtual ~WeightProvider() = default;
+
+    // M6.3: raw (quantized, zero-copy) access to a tensor's file bytes, for
+    // backends that consume native quant layouts (MoE expert stacks).
+    // Empty span = unsupported (caller falls back to the FP32 path).
+    virtual std::span<const uint8_t> get_tensor_raw(const std::string& name) const {
+        (void)name;
+        return {};
+    }
 
     // Retrieve a tensor as FP32, row-major [rows, cols].
     // The pointer is owned by the provider; the executor does not delete it.

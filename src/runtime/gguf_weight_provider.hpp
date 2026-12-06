@@ -50,6 +50,15 @@ public:
     // Access to the underlying parsed file (for inventory / tests).
     const gguf::GGUFFile& file() const { return file_; }
 
+    // M6.3: zero-copy raw file bytes for native-quant backends (MoE expert
+    // stacks). index_ is built once at open() and read-only afterwards, so
+    // this needs no lock; get_tensor_data is pure offset math on the mmap.
+    std::span<const uint8_t> get_tensor_raw(const std::string& name) const override {
+        auto it = index_.find(name);
+        if (it == index_.end()) return {};
+        return file_.get_tensor_data(*it->second);
+    }
+
     // Stats (for tests / diagnostics).
     size_t cache_hits() const { return cache_hits_; }
     size_t cache_misses() const { return cache_misses_; }
