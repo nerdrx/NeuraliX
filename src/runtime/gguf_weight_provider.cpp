@@ -169,4 +169,14 @@ const float* GGUFWeightProvider::get_tensor(const std::string& name,
     return cit->second.data.data();
 }
 
+// M5.9 P0-a: expert planes via the shared strided-decode plane cache.
+// Keeps the 1 GB FP32 expert stacks out of the full-tensor LRU entirely —
+// the bench path (GGUFWeightProvider) and the serving path
+// (QuantDequantCache) now share ONE plane implementation.
+const float* GGUFWeightProvider::get_expert_plane(const std::string& name,
+                                                  int expert, size_t& rows,
+                                                  size_t& cols) const {
+    return plane_cache_.get(file_, name, expert, rows, cols);
+}
+
 } // namespace neuralix::runtime

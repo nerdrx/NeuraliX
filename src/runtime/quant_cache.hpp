@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "gguf/gguf_parser.hpp"
+#include "runtime/expert_plane_cache.hpp"
 #include "runtime/graph_executor.hpp"
 
 namespace neuralix::runtime {
@@ -62,11 +63,10 @@ public:
     const float* get_tensor(const std::string& name, size_t& rows, size_t& cols) const override;
 
     // M5.9 P0-a: dequantize ONE expert plane [d0, d1, d2] -> contiguous
-    // [d0*d1] FP32 straight from the mmap. The plane buffer is reused per
-    // (name, expert) so the hot path (same expert repeatedly across
-    // requests) avoids re-dequant without ever materializing the full
-    // 1 GB stack. Bounded LRU of plane buffers; big-tensor cap shared with
-    // the full-tensor pool (planes are ~1/256th of a stack: ~4 MB each).
+    // [d0*d1] FP32 straight from the mmap via the SHARED ExpertPlaneCache
+    // (same implementation GGUFWeightProvider uses — one plane code path,
+    // no drift between bench and serving). Bounded plane LRU; the full
+    // 1 GB stacks never enter the big-tensor cache.
     const float* get_expert_plane(const std::string& name, int expert,
                                   size_t& rows, size_t& cols) const override;
 
@@ -94,30 +94,16 @@ private:
         uint64_t tick = 0;
     };
 
-    // M5.9 P0-a: one dequantized expert plane per (tensor, expert) key.
-    struct PlaneEntry {
-        std::vector<float> data; // FP32 [d0*d1], contiguous
-        size_t rows = 0;         // d0*d1
-        uint64_t tick = 0;
-    };
-
     void evict_big_if_needed() const;
     void evict_small_if_needed() const;
-    void evict_planes_if_needed() const;
 
     const gguf::GGUFFile& file_;
     mutable std::unordered_map<std::string, Entry> cache_;
     mutable std::vector<std::string> lru_; // front = LRU, back = MRU (all entries)
-    // Plane cache: key = name + "#" + expert. Separate from the full-tensor
-    // LRU so expert traffic can never evict norms/biases and vice versa.
-    mutable std::unordered_map<std::string, PlaneEntry> planes_;
-    mutable std::vector<std::string> plane_lru_;
-    mutable std::atomic<uint64_t> plane_bytes_{0};
-    mutable std::atomic<size_t> plane_hits_{0};
-    mutable std::atomic<size_t> plane_misses_{0};
-    // Guards plane_lru_/planes_ mutation; the executor calls get_expert_plane
-    // sequentially today, but the worker pool (M5.7+) may not stay that way.
-    mutable std::mutex plane_mu_;
+    // M5.9 P0-a: expert planes live in the SHARED cache (one implementation
+    // across providers); separate LRU so expert traffic can't evict
+    // norms/biases and vice versa.
+    mutable ExpertPlaneCache plane_cache_;
     mutable std::atomic<uint64_t> tick_{0};
     size_t big_cap_, small_cap_;
 };

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "gguf/gguf_parser.hpp"
+#include "runtime/expert_plane_cache.hpp"
 #include "runtime/graph_executor.hpp"
 
 namespace neuralix::runtime {
@@ -35,6 +36,11 @@ public:
     ~GGUFWeightProvider();
 
     const float* get_tensor(const std::string& name, size_t& rows, size_t& cols) const override;
+
+    // M5.9 P0-a: strided single-expert planes via the shared plane cache —
+    // never materializes the 1 GB FP32 stack for expert GEMVs.
+    const float* get_expert_plane(const std::string& name, int expert,
+                                  size_t& rows, size_t& cols) const override;
 
     // Access to the underlying parsed file (for inventory / tests).
     const gguf::GGUFFile& file() const { return file_; }
@@ -70,6 +76,9 @@ private:
     mutable size_t cache_hits_ = 0;
     mutable size_t cache_misses_ = 0;
     size_t cache_capacity_;
+    // M5.9 P0-a: expert-plane LRU (separate from the full-tensor LRU so
+    // expert traffic never evicts norms/projections and vice versa).
+    mutable ExpertPlaneCache plane_cache_;
 };
 
 } // namespace neuralix::runtime
