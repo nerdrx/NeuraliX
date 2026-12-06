@@ -2,7 +2,7 @@
 
 A standalone C++20 inference + serving engine for **Qwen4-35B-A3B** (GGUF), built for **AMD RX 7900 XTX** (`gfx1100`, RDNA3). No llama.cpp dependency at runtime — every kernel is transcribed or designed from scratch, with the local llama.cpp tree as mathematical ground truth only.
 
-> **Status**: M1–M4.1 complete (parser, memory tier, kernel library, CPU graph executor with verified full 41-block forward on real weights). **M5 serving layer complete** (tokenizer, chat template, decode core, HTTP/SSE server, OpenAI-compatible API — 23 test suites). GPU (HIP) execution lands at M6.
+> **Status**: M1–M5 complete (parser, memory tier, kernel library, CPU graph executor, real-weight forward, full serving layer — 25 test suites, first real chat completion in flight). **M6 integration in progress**: GPU GEMV backend (44× logits head) + fused native-quant MoE kernels live-verified on the real 33 GB model (every MoE call on GPU, zero fallbacks). KV-cache incremental decode next.
 
 ## Why
 
@@ -53,6 +53,13 @@ token → embedding (IQ4_NL) → hc_init (broadcast to 4 streams)
 
 Verified end-to-end: **full 41-block forward on real dequantized weights** produces finite, non-degenerate logits on CPU (`tests/test_real_forward`, ~90 s cold).
 
+### GPU execution (M6, gfx1100)
+
+- **hip_gemv** — fused GEMV over dequantized weights; bitwise-exact vs an explicit-`fmaf` CPU reference, **4.8–44×** over the CPU twin. Routes the 248K×2048 logits head through a device-resident weight cache (`--gpu-gb`).
+- **Fused MoE FFN on the native interleaved-quant layout** — the key finding: `E == QK_K == 256`, so one 256-weight quant block covers **all** experts of one `(i,f)` position, turning routed-expert GEMV into a single-lane decode (~10 B of a block instead of materializing a 1 GB FP32 plane). Gate/up → SiLU → weighted-down runs directly on IQ4_XS/Q4_K bytes (`--gpu-moe-gb`); lane decoders bit-exact vs full CPU dequant, fused kernel verified against a CPU reference on real block geometry (scale-normalized error ~2e-06).
+- **Pluggable backend interface** — `GemvBackend` hook on the executor: CPU fallback is bitwise-identical by contract, and backend call/failure counters are exposed on `/status` so the fast path can never silently opt out.
+- Verified live on the real model: `moe_calls=1458, moe_failures=0` — one 435 MB device upload per layer, every call on GPU. End-to-end wall time is still host-bound (KV-cache recompute is the remaining O(n²) term).
+
 ### Serving layer (M5)
 
 The full request path exists and is tested end-to-end over real TCP sockets — only the 33 GB real-model wiring (`neuralix-serve`) is left:
@@ -74,12 +81,12 @@ Gotchas encoded in code + tests: chunked SSE responses must **not** carry `Conte
 
 ## Build & test
 
-Requires: C++20 compiler, CMake ≥ 3.20. (ROCm/HIP paths are configured but unused until M6.)
+Requires: C++20 compiler, CMake ≥ 3.20. GPU features (`--gpu-gb`, `--gpu-moe-gb`) need ROCm ≥ 7 and a gfx1100 GPU; the CMake build stays CPU-only and the GPU path is built by a split hipcc/g++ recipe (see `docs/M6_GPU_PLAN.md`).
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j$(nproc)
-ctest --test-dir build          # 23 suites; fast path skips real-model tests
+ctest --test-dir build          # 25 suites; fast path skips real-model tests
 
 # Real-model verification (needs the 33 GB GGUF):
 NEURALIX_TEST_GGUF=/path/to/model.gguf ctest --test-dir build
@@ -114,8 +121,8 @@ Every kernel documents its source line-by-line in its header:
 - [x] **M4.1** — CPU graph executor + real-weight forward verification
 - [ ] **M4.2–4.5** — HIP graph capture, chunked prefill, radix prefix cache, MTP speculative verifier
 - [x] **M5** — serving layer: BPE tokenizer (golden-verified), chat template (byte-exact), sampler + generation loop, epoll HTTP/SSE server, OpenAI-compatible API (chat/completions + SSE streaming + completions + models + health + metrics)
-- [ ] **M5.5** — `neuralix-serve`: wire the real 33 GB model into `GenerationBackend` + CLI launcher + spec-conformance suite
-- [ ] **M6** — HIP integration on gfx1100 (the GPU unlock)
+- [x] **M5.5** — `neuralix-serve`: real 33 GB model wired into `GenerationBackend`, CLI launcher, verbose request log, modular status dashboard
+- [ ] **M6** — HIP integration on gfx1100: ✅ readiness probe, ✅ hip_gemv + logits-head offload, ✅ fused native-quant MoE (live-verified), 🟡 KV-cache incremental decode, ⚪ TTFT/TPS benchmark matrix
 
 ## License
 
