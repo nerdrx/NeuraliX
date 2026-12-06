@@ -174,11 +174,24 @@ std::vector<const float*> ExpertPlaneCache::get_planes(
         grouped = true;
     }
     if (!grouped) {
-        // Fallback (unsupported type / d2): per-expert strided decode.
+        // Fallback for quant types the plane kernels don't cover (this model
+        // MIXES types across blocks — blk.24.ffn_down_exps is NOT IQ4_XS/Q4_K
+        // and threw here once): mirror ExpertPlaneCache::get's fallback —
+        // full dequant into thread-local scratch ONCE, then strided copy
+        // per missing expert. Slow but correct; never cached as a stack.
+        thread_local std::vector<float> scratch;
+        const size_t n = info->num_elements();
+        scratch.resize(n);
+        if (!kernels::dequant_row(type_id, span.data(), scratch.data(), n)) {
+            throw std::runtime_error("expert_plane_cache: dequant failed for " + name);
+        }
+        const size_t plane_stride = d1 * d2;
         for (size_t m = 0; m < missing.size(); ++m) {
-            if (!kernels::dequant_expert_plane(type_id, span.data(), d0, d1, d2,
-                                               miss_experts[m], out_ptrs[m])) {
-                throw std::runtime_error("expert_plane_cache: grouped decode failed for " + name);
+            const int ex = miss_experts[m];
+            float* dst = out_ptrs[m];
+            for (size_t i = 0; i < d0; ++i) {
+                const float* src = scratch.data() + i * plane_stride + static_cast<size_t>(ex);
+                for (size_t f = 0; f < d1; ++f) dst[i * d1 + f] = src[f * d2];
             }
         }
     }
