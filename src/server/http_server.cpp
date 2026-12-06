@@ -1,7 +1,9 @@
 #include "server/http_server.hpp"
 
+#include <arpa/inet.h>
 #include <cerrno>
 #include <csignal>
+#include <cstdio>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/epoll.h>
@@ -208,6 +210,29 @@ void HttpServer::on_readable(int fd) {
         }
         if (st == ParseStatus::Ok) {
             HttpRequest req = c.parser.take_request(); // resets for keep-alive
+            // M5.8: stamp caller identity for request logging (llama-swap
+            // style "Source/Caller" column). Best-effort; empty on failure.
+            if (req.peer.empty()) {
+                sockaddr_storage peer_addr{};
+                socklen_t peer_len = sizeof(peer_addr);
+                if (::getpeername(fd, reinterpret_cast<sockaddr*>(&peer_addr),
+                                  &peer_len) == 0) {
+                    char host[INET6_ADDRSTRLEN] = {0};
+                    char port[8] = {0};
+                    if (peer_addr.ss_family == AF_INET) {
+                        auto* s4 = reinterpret_cast<sockaddr_in*>(&peer_addr);
+                        inet_ntop(AF_INET, &s4->sin_addr, host, sizeof(host));
+                        snprintf(port, sizeof(port), "%d",
+                                 ntohs(s4->sin_port));
+                    } else if (peer_addr.ss_family == AF_INET6) {
+                        auto* s6 = reinterpret_cast<sockaddr_in6*>(&peer_addr);
+                        inet_ntop(AF_INET6, &s6->sin6_addr, host, sizeof(host));
+                        snprintf(port, sizeof(port), "%d",
+                                 ntohs(s6->sin6_port));
+                    }
+                    if (host[0]) req.peer = std::string(host) + ":" + port;
+                }
+            }
             // Hand off to the worker pool: the event loop NEVER runs
             // handlers, so a long generation cannot block this or any other
             // connection. The fd is paused while a worker owns it; on

@@ -127,12 +127,21 @@ public:
         status_->requests_total.fetch_add(1, std::memory_order_relaxed);
 
         const auto t0 = std::chrono::steady_clock::now();
+        // M5.8: prefill/decode time split — the first Decode hook firing
+        // marks prefill completion (prompt processed + first token sampled).
+        std::chrono::steady_clock::time_point t_prefill_end{};
+        bool prefill_measured = false;
         // Per-request cancel: abort ONLY if the cancelled token is ours.
         const uint64_t my_token = cfg.cancel_token;
-        auto hook = [this, &rq, t0, my_token](server::RequestPhase phase,
-                                              uint64_t done, uint64_t) -> bool {
+        auto hook = [this, &rq, t0, my_token, &t_prefill_end,
+                     &prefill_measured](server::RequestPhase phase,
+                                        uint64_t done, uint64_t) -> bool {
             rq.phase.store(static_cast<int>(phase));
             rq.tokens_done.store(done);
+            if (phase == server::RequestPhase::Decode && !prefill_measured) {
+                prefill_measured = true;
+                t_prefill_end = std::chrono::steady_clock::now();
+            }
             if (phase == server::RequestPhase::Decode && done > 0) {
                 const double el = std::chrono::duration<double>(
                                       std::chrono::steady_clock::now() - t0)
@@ -160,6 +169,13 @@ public:
         rec.finish = res.finish == server::FinishReason::StopToken
                          ? "stop"
                          : res.finish == server::FinishReason::Aborted ? "abort" : "length";
+        // M5.8: verbose request log fields (llama-swap style).
+        rec.source = cfg.source;
+        rec.task = cfg.task;
+        if (prefill_measured) {
+            rec.prefill_sec = std::chrono::duration<double>(t_prefill_end - t0).count();
+            rec.decode_sec = lat > rec.prefill_sec ? lat - rec.prefill_sec : 0.0;
+        }
         status_->record_request(rec);
         rq.phase.store(static_cast<int>(server::RequestPhase::Idle));
         // Owner clears a cancel that targeted us, so a stale token can't

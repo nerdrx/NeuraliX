@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace neuralix::server {
@@ -40,6 +41,12 @@ struct GenerationConfig {
     // THIS token is cancelled — concurrent requests are unaffected.
     // 0 = no cancellation scope.
     uint64_t cancel_token = 0;
+
+    // M5.8 observability (ignored by the generator; read by backends that
+    // log request history): task label ("chat"/"completion") and caller
+    // identity (HttpRequest::peer).
+    std::string task;
+    std::string source;
 };
 
 enum class FinishReason : uint8_t {

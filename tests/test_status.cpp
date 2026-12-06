@@ -149,17 +149,51 @@ void test_rings() {
         RequestRecord r;
         r.id = static_cast<uint64_t>(i);
         r.completion_tokens = 3;
+        r.prompt_tokens = 7;
         st.record_request(r);
     }
     CHECK(st.history.size() == ServerStatus::kHistoryCap);
     CHECK(st.history.front().id == 5); // oldest kept is 25-20
     CHECK(st.tokens_total.load() == 75);
+    // M5.8: prompt tokens accumulate too, and at_ms is auto-filled.
+    CHECK(st.prompt_tokens_total.load() == 175);
+    CHECK(st.history.front().at_ms > 0);
 
     for (int i = 0; i < 12; ++i) {
         st.record_error(static_cast<uint64_t>(i), "e" + std::to_string(i));
     }
     CHECK(st.errors.size() == ServerStatus::kErrorCap);
     CHECK(st.errors.front().message == "e2");
+    std::cout << "PASSED\n";
+}
+
+// Regression for the M5.6 dashboard bug the user reported ("only the build
+// card has data"): module fragments register window.__nx.<name> in inline
+// <script> tags at parse time, so the shell's init MUST appear before them
+// in the assembled page — otherwise every renderer throws on registration
+// and panels stay on placeholders. Encode the browser's execution order.
+void test_page_script_order() {
+    std::cout << "Test: page shell inits window.__nx before module scripts... ";
+    StatusRegistry reg;
+    class FragModule : public StatusModule {
+    public:
+        std::string name() const override { return "frag"; }
+        std::string json() const override { return "{}"; }
+        std::string html() const override {
+            return "<div id=\"mod-frag\"><script>"
+                   "window.__nx.frag=function(d,el){el.textContent='x';};"
+                   "</script></div>";
+        }
+    };
+    reg.add(std::make_unique<FragModule>());
+    std::string h = reg.html_all();
+    const std::string init = "window.__nx = window.__nx || {}";
+    const std::string frag = "window.__nx.frag=";
+    size_t p_init = h.find(init);
+    size_t p_frag = h.find(frag);
+    CHECK(p_init != std::string::npos); // shell carries the init
+    CHECK(p_frag != std::string::npos); // fragment carried its renderer
+    CHECK(p_init < p_frag);              // init executes FIRST
     std::cout << "PASSED\n";
 }
 
@@ -263,6 +297,7 @@ int main() {
     test_registry_merge();
     test_eta_honesty();
     test_rings();
+    test_page_script_order();
     test_generator_hook();
     test_cancel_token_isolation();
     test_generator_token_cancel();

@@ -70,6 +70,15 @@ std::string page_shell() {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>NeuraliX</title>
+<!-- window.__nx init MUST precede the module fragments injected at the
+     MODULES marker below: each module's inline script registers
+     window.__nx.<name> at parse time. The original M5.6 layout initialized
+     it AFTER the fragments, so every renderer threw "cannot set property of
+     undefined" and panels stayed stuck on placeholders (only the
+     server-side-rendered Build card showed data). NOTE: html_all() replaces
+     the FIRST occurrence of the marker, so this comment must not contain
+     the marker text literally. -->
+<script>window.__nx = window.__nx || {};</script>
 <style>
   :root { color-scheme: dark; }
   body { background:#0d1117; color:#c9d1d9; font:14px/1.5 system-ui,sans-serif;

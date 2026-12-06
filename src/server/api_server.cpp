@@ -305,6 +305,9 @@ void register_api_routes(HttpServer& server,
                      cfg.sampling.repetition_penalty = chat.repetition_penalty;
                      cfg.sampling.seed = chat.seed;
                      cfg.stop_tokens = {backend->eos_id()};
+                     // M5.8: observability metadata for request history.
+                     cfg.task = "chat";
+                     cfg.source = req.peer;
                      // M5.6: per-request cancel token — this request's stream
                      // writes own it; cancelling it aborts ONLY this generation.
                      cfg.cancel_token = backend->reserve_cancel_token();
@@ -420,6 +423,9 @@ void register_api_routes(HttpServer& server,
                          mt && mt->is_number()) {
                          cfg.max_new_tokens = mt->as_int(64);
                      }
+                     // M5.8: observability metadata for request history.
+                     cfg.task = "completion";
+                     cfg.source = req.peer;
                      GenerationResult gen;
                      if (!backend->generate(prompt_tokens, cfg, nullptr, &gen)) {
                          res.set("content-type", "application/json");

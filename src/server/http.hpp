@@ -27,6 +27,9 @@ struct HttpRequest {
     std::string path;     // path component
     std::string query;    // query component (no '?'), empty if none
     std::string version = "HTTP/1.1";
+    // Transport metadata (M5.8): stamped by HttpServer from getpeername,
+    // e.g. "127.0.0.1:54321". Empty when the parser is used standalone.
+    std::string peer;
     // Header names lower-cased on store; repeated headers allowed.
     std::multimap<std::string, std::string> headers;
     std::string body;

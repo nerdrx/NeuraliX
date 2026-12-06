@@ -61,6 +61,8 @@ inline bool cancel_targeted(uint64_t cancelled_token, uint64_t my_token) {
 }
 
 // One finished request, kept in a bounded ring for the HistoryModule.
+// M5.8: verbose llama-swap-style logging — timestamp, caller source,
+// task label, and the prefill/decode time split.
 struct RequestRecord {
     uint64_t id = 0;
     uint64_t prompt_tokens = 0;
@@ -68,6 +70,11 @@ struct RequestRecord {
     double latency_sec = 0.0;
     double tok_per_sec = 0.0;
     std::string finish; // "stop" | "length" | "abort" | "error"
+    uint64_t at_ms = 0; // wall-clock ms of completion (0 = fill at record time)
+    std::string source; // caller identity (peer ip:"port"), "" = unknown
+    std::string task;   // "chat" | "completion" | ...
+    double prefill_sec = 0.0; // prompt-processing time (0 = not measured)
+    double decode_sec = 0.0;  // token-generation time (0 = not measured)
 };
 
 // Recent errors, bounded ring (ErrorModule).
@@ -97,7 +104,8 @@ struct ServerStatus {
 
     // Process counters.
     std::atomic<uint64_t> requests_total{0};
-    std::atomic<uint64_t> tokens_total{0};
+    std::atomic<uint64_t> tokens_total{0};        // generated tokens
+    std::atomic<uint64_t> prompt_tokens_total{0}; // processed (prefill) tokens
     std::chrono::steady_clock::time_point boot = std::chrono::steady_clock::now();
 
     RequestState req;

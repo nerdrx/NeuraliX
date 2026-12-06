@@ -49,13 +49,21 @@ std::string panel(const std::string& name, const std::string& title,
 
 // ---- ServerStatus ring maintenance -----------------------------------------
 
-void ServerStatus::record_request(const RequestRecord& r) {
+void ServerStatus::record_request(const RequestRecord& r_in) {
+    RequestRecord r = r_in;
+    if (r.at_ms == 0) {
+        r.at_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count());
+    }
     history.push_back(r);
     if (history.size() > kHistoryCap) {
         history.erase(history.begin(),
                       history.end() - static_cast<long>(kHistoryCap));
     }
     tokens_total.fetch_add(r.completion_tokens, std::memory_order_relaxed);
+    prompt_tokens_total.fetch_add(r.prompt_tokens, std::memory_order_relaxed);
 }
 
 void ServerStatus::record_error(uint64_t request_id, const std::string& message) {
@@ -199,6 +207,8 @@ public:
                  json_int(static_cast<int>(st_->requests_total.load())));
         json_set(o, "tokens_total",
                  json_int(static_cast<int>(st_->tokens_total.load())));
+        json_set(o, "prompt_tokens_total",
+                 json_int(static_cast<int>(st_->prompt_tokens_total.load())));
         return json_dump(o);
     }
 
@@ -208,11 +218,18 @@ public:
             "<div class=\"kv\"><span>rss</span><b id=\"sy-rss\">—</b></div>"
             "<div class=\"kv\"><span>uptime</span><b id=\"sy-up\">—</b></div>"
             "<div class=\"kv\"><span>requests</span><b id=\"sy-req\">—</b></div>"
+            // llama-swap-style cumulative counters: prompt processing vs
+            // token generation (llama-swap also shows cached-prefix tokens —
+            // ours land with the M6 radix prefix cache, so no fake column).
+            "<div class=\"kv\"><span>prompt tokens</span><b id=\"sy-ptok\">—</b></div>"
+            "<div class=\"kv\"><span>generated</span><b id=\"sy-gtok\">—</b></div>"
             "<script>window.__nx.system=function(d,el){"
             "el.querySelector('#sy-model').textContent=d.model;"
             "el.querySelector('#sy-rss').textContent=d.rss_mb.toFixed(0)+' MB';"
             "el.querySelector('#sy-up').textContent=Math.round(d.uptime_sec)+'s';"
-            "el.querySelector('#sy-req').textContent=d.requests_total+' ('+d.tokens_total+' tok)';"
+            "el.querySelector('#sy-req').textContent=d.requests_total;"
+            "el.querySelector('#sy-ptok').textContent=(d.prompt_tokens_total||0).toLocaleString();"
+            "el.querySelector('#sy-gtok').textContent=(d.tokens_total||0).toLocaleString();"
             "};</script>";
         return panel("system", "Server", body);
     }
@@ -233,10 +250,15 @@ public:
         for (const auto& r : st_->history) {
             JsonValue o = json_object();
             json_set(o, "id", json_int(static_cast<int>(r.id % 2147483647)));
+            json_set(o, "at_ms", json_num(static_cast<double>(r.at_ms)));
+            json_set(o, "source", json_str(r.source));
+            json_set(o, "task", json_str(r.task));
             json_set(o, "prompt_tokens", json_int(static_cast<int>(r.prompt_tokens)));
             json_set(o, "completion_tokens", json_int(static_cast<int>(r.completion_tokens)));
             json_set(o, "latency_sec", json_num(r.latency_sec));
             json_set(o, "tok_per_sec", json_num(r.tok_per_sec));
+            json_set(o, "prefill_sec", json_num(r.prefill_sec));
+            json_set(o, "decode_sec", json_num(r.decode_sec));
             json_set(o, "finish", json_str(r.finish));
             json_push(arr, std::move(o));
         }
@@ -244,19 +266,36 @@ public:
     }
 
     std::string html() const override {
+        // Verbose llama-swap-style log: ID, time, source, task, status,
+        // prompt/gen tokens, prefill/decode split, duration.
         std::string body =
-            "<table><tbody id=\"hi-body\"><tr><td class=\"dim\">no requests yet"
-            "</td></tr></tbody></table>"
+            "<div style=\"overflow-x:auto\"><table><thead><tr>"
+            "<th>ID</th><th>Time</th><th>Source</th><th>Task</th>"
+            "<th>Status</th><th>Prompt</th><th>Gen</th>"
+            "<th>Prefill</th><th>Decode</th><th>Dur</th>"
+            "</tr></thead><tbody id=\"hi-body\"><tr><td class=\"dim\" colspan=\"10\">"
+            "no requests yet</td></tr></tbody></table></div>"
             "<script>window.__nx.history=function(d,el){"
-            "// innerHTML safe: same-origin /status JSON; all fields are numeric"
-            "// or internal finish-reason strings (stop/length/abort/error)."
+            "// innerHTML safe: same-origin /status JSON; fields are numeric,"
+            "// timestamps, or internal strings (finish reason, task label,"
+            "// peer ip:port) — never remote/untrusted input."
             "if(!d.length)return;"
-            "var rows=d.slice(-8).reverse().map(function(r){"
-            "return '<tr><td>#'+r.id+'</td><td>'+r.completion_tokens+' tok</td><td>'+r.tok_per_sec.toFixed(2)+'/s</td><td class=\\\"'+(r.finish==='stop'?'ok':'dim')+'\\\">'+r.finish+'</td></tr>';"
-            "});"
+            "function fmtT(ms){var t=new Date(ms);"
+            "function p(n){return (n<10?'0':'')+n;}"
+            "return p(t.getHours())+':'+p(t.getMinutes())+':'+p(t.getSeconds());}"
+            "function fmtS(s){return s>0?s.toFixed(2)+'s':'—';}"
+            "var rows=d.slice(-10).reverse().map(function(r){"
+            "return '<tr><td>#'+r.id+'</td><td>'+fmtT(r.at_ms)+'</td>'"
+            "+'<td class=\"dim\">'+(r.source||'—')+'</td>'"
+            "+'<td>'+(r.task||'—')+'</td>'"
+            "+'<td class=\"'+(r.finish==='stop'?'ok':'dim')+'\">'+r.finish+'</td>'"
+            "+'<td>'+r.prompt_tokens+'</td><td>'+r.completion_tokens+'</td>'"
+            "+'<td class=\"dim\">'+fmtS(r.prefill_sec)+'</td>'"
+            "+'<td class=\"dim\">'+fmtS(r.decode_sec)+'</td>'"
+            "+'<td>'+r.latency_sec.toFixed(1)+'s</td></tr>';});"
             "el.querySelector('#hi-body').innerHTML=rows.join('');"
             "};</script>";
-        return panel("history", "Recent requests", body);
+        return panel("history", "Request log", body);
     }
 
 private:
