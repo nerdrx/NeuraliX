@@ -90,7 +90,8 @@ std::string page_shell() {
          margin:0; padding:24px; }
   h1 { font-size:18px; color:#58a6ff; margin:0 0 4px; }
   .sub { color:#8b949e; font-size:12px; margin-bottom:20px; }
-  .grid { display:grid; gap:16px; grid-template-columns:repeat(auto-fit,minmax(0,1fr));
+  .grid { display:grid; gap:16px;
+          grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));
           align-items:start; }
   .panel { background:#161b22; border:1px solid #30363d; border-radius:8px;
            padding:16px; min-width:0; overflow:hidden; }
