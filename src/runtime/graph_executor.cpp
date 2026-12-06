@@ -33,13 +33,16 @@ const float* fetch_matrix(const WeightProvider& w, const std::string& name,
 // independent dot product (fixed inner-loop order) and threads write DISJOINT
 // out[o] slices -> bitwise-identical to the sequential loop (determinism
 // test enforces). Static chunking in ThreadPool keeps the split stable.
-//   gemv:      out[o] = sum_i x[i] * W[i*C + o]
-//   gemv_acc:  out[o] += scale * (sum_i x[i] * W[i*C + o])   (out pre-zeroed)
-void gemv_range(const float* x, const float* W, int C, float* out,
+//   gemv:      out[o] = sum_{k<K} x[k] * W[k*C + o]
+//   gemv_acc:  out[o] += scale * (sum_{k<K} x[k] * W[k*C + o])  (out pre-zeroed)
+// W is row-major [K, C]: K = input/reduction length, C = row stride.
+// (First version conflated K and C — the logits head then read K=vocab
+// floats from a K=n_embd vector: segfault. Keep them separate.)
+void gemv_range(const float* x, const float* W, int K, int C, float* out,
                 uint64_t b, uint64_t e, float scale, bool accumulate) {
     for (uint64_t o = b; o < e; ++o) {
         float acc = 0.0f;
-        for (int i = 0; i < C; ++i) {
+        for (int i = 0; i < K; ++i) {
             acc += x[i] * W[(size_t)i * C + o];
         }
         if (accumulate) out[o] += scale * acc;
@@ -47,10 +50,10 @@ void gemv_range(const float* x, const float* W, int C, float* out,
     }
 }
 
-void parallel_gemv(const float* x, const float* W, int C, float* out,
+void parallel_gemv(const float* x, const float* W, int K, int C, float* out,
                    int n_out, float scale = 1.0f, bool accumulate = false) {
     pool().parallel_for(0, (uint64_t)n_out, 32, [&](uint64_t b, uint64_t e) {
-        gemv_range(x, W, C, out, b, e, scale, accumulate);
+        gemv_range(x, W, K, C, out, b, e, scale, accumulate);
     });
 }
 } // namespace
@@ -147,7 +150,8 @@ bool GraphExecutor::run_recurrent_block(int il, const float* mixed, float* out, 
     std::vector<float> qkvz((size_t)n_tokens * (conv_ch + plan_.ssm_inner));
     for (int t = 0; t < n_tokens; ++t) {
         // W^T * x -> out (matmul: mixed[t] * W_qkvz -> qkvz[t])
-        parallel_gemv(mixed + (size_t)t * n_embd, w_qkvz, conv_ch + plan_.ssm_inner,
+        parallel_gemv(mixed + (size_t)t * n_embd, w_qkvz, n_embd,
+                      conv_ch + plan_.ssm_inner,
                       qkvz.data() + (size_t)t * (conv_ch + plan_.ssm_inner),
                       conv_ch + plan_.ssm_inner);
     }
@@ -210,7 +214,7 @@ bool GraphExecutor::run_recurrent_block(int il, const float* mixed, float* out, 
         // Beta and alpha (per v-head).
         size_t w_beta_alpha_r, w_beta_alpha_c; const float* w_beta_alpha = fetch_matrix(*weights_, prefix + ".ssm_beta_alpha.weight", w_beta_alpha_r, w_beta_alpha_c);
         std::vector<float> beta_alpha(2 * h_v);
-        parallel_gemv(mixed + (size_t)t * n_embd, w_beta_alpha, 2 * h_v,
+        parallel_gemv(mixed + (size_t)t * n_embd, w_beta_alpha, n_embd, 2 * h_v,
                       beta_alpha.data(), h_v);
         for (int h = 0; h < h_v; ++h) {
             beta_alpha[h + h_v] = beta_alpha[h]; // alpha = beta (simplified mock; real uses ssm_dt.bias + softplus)
@@ -262,7 +266,8 @@ bool GraphExecutor::run_recurrent_block(int il, const float* mixed, float* out, 
 
         // ssm_out: [ssm_inner, n_embd] matmul.
         size_t w_ssm_out_r, w_ssm_out_c; const float* w_ssm_out = fetch_matrix(*weights_, prefix + ".ssm_out.weight", w_ssm_out_r, w_ssm_out_c);
-        parallel_gemv(attn_head, w_ssm_out, n_embd, out + (size_t)t * n_embd, n_embd);
+        parallel_gemv(attn_head, w_ssm_out, plan_.ssm_inner, n_embd,
+                      out + (size_t)t * n_embd, n_embd);
     }
 
     return true;
@@ -520,16 +525,16 @@ bool GraphExecutor::run_moe_ffn(int il, const float* mixed, float* out, int n_to
         std::vector<const float*> p_gate = weights_->get_expert_planes(prefix + ".ffn_gate_exps.weight", sel_e);
         std::vector<std::vector<float>> g_act(expert_used, std::vector<float>(expert_ffn));
         for (int s = 0; s < expert_used; ++s) {
-            parallel_gemv(mixed + (size_t)t * n_embd, p_gate[s], expert_ffn,
-                          g_act[s].data(), expert_ffn);
+            parallel_gemv(mixed + (size_t)t * n_embd, p_gate[s], n_embd,
+                          expert_ffn, g_act[s].data(), expert_ffn);
         }
 
         // Stage 2: up planes, fused with silu(gate)*up into g_act.
         std::vector<const float*> p_up = weights_->get_expert_planes(prefix + ".ffn_up_exps.weight", sel_e);
         std::vector<float> up_out(expert_ffn);
         for (int s = 0; s < expert_used; ++s) {
-            parallel_gemv(mixed + (size_t)t * n_embd, p_up[s], expert_ffn,
-                          up_out.data(), expert_ffn);
+            parallel_gemv(mixed + (size_t)t * n_embd, p_up[s], n_embd,
+                          expert_ffn, up_out.data(), expert_ffn);
             kernels::silu(g_act[s].data(), g_act[s].data(), expert_ffn);
             for (int f = 0; f < expert_ffn; ++f) g_act[s][f] *= up_out[f];
         }
@@ -538,7 +543,7 @@ bool GraphExecutor::run_moe_ffn(int il, const float* mixed, float* out, int n_to
         // (sequential experts, disjoint o slices per gemv -> deterministic).
         std::vector<const float*> p_down = weights_->get_expert_planes(prefix + ".ffn_down_exps.weight", sel_e);
         for (int s = 0; s < expert_used; ++s) {
-            parallel_gemv(g_act[s].data(), p_down[s], n_embd,
+            parallel_gemv(g_act[s].data(), p_down[s], expert_ffn, n_embd,
                           out + (size_t)t * n_embd, n_embd, sel_w[s], /*accumulate=*/true);
         }
     }
@@ -612,7 +617,8 @@ bool GraphExecutor::run_final_mixer(const float* res, float* logits, int n_token
     // biggest GEMV in the model.
     size_t w_out_r, w_out_c; const float* w_out = fetch_matrix(*weights_, "output.weight", w_out_r, w_out_c);
     for (int t = 0; t < n_tokens; ++t) {
-        parallel_gemv(mixed.data() + (size_t)t * plan_.n_embd, w_out, plan_.vocab,
+        parallel_gemv(mixed.data() + (size_t)t * plan_.n_embd, w_out,
+                      plan_.n_embd, plan_.vocab,
                       logits + (size_t)t * plan_.vocab, plan_.vocab);
     }
 
