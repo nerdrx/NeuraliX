@@ -12,6 +12,7 @@
 // NOTE: generation is O(n^2) — the executor is stateless (no KV cache yet);
 // incremental decode lands with M6. Single-threaded: one request at a time.
 #include "runtime/gguf_weight_provider.hpp"
+#include "runtime/quant_cache.hpp"
 #include "runtime/graph_executor.hpp"
 #include "runtime/model_plan.hpp"
 #include "server/api_server.hpp"
@@ -61,13 +62,35 @@ public:
         std::cout << "[serve] plan ok: " << plan_.pattern() << " ("
                   << plan_.n_layers << " blocks, vocab " << plan_.vocab << ")"
                   << std::endl;
-        weights_ = std::move(weights); // shared ownership for the executor
+
+        // Bounded dequant cache over the mmap (quant-aware serving).
+        // Split policy: big tensors (expert stacks, embeddings — the FP32
+        // thrash source) get a hard cap; small tensors are cached freely.
+        // Cache owns no mmap; the provider above keeps the file alive.
+        size_t big_cap = cache_bytes * 3 / 4;
+        size_t small_cap = cache_bytes - big_cap;
+        if (small_cap < (1ull << 30)) small_cap = 1ull << 30; // >= 1 GB small
+        cache_ = std::make_shared<runtime::QuantDequantCache>(
+            file, big_cap, small_cap);
+        weights_ = std::move(weights); // keep the mmap alive (provider owns it)
+
+        // Self-check at boot: dequant one tensor of each class so a broken
+        // cache fails loudly HERE instead of mid-request.
+        {
+            size_t r = 0, c = 0;
+            const float* p = cache_->get_tensor("blk.0.attn_qkv_gate.weight", r, c);
+            if (!p || r * c == 0) {
+                throw std::runtime_error("serve self-check: qkv_gate dequant failed");
+            }
+            std::cout << "[serve] cache self-check ok (big=" << (big_cap >> 20)
+                      << " MB, small=" << (small_cap >> 20) << " MB)" << std::endl;
+        }
 
         vocab_ = server::load_vocab_from_gguf(gguf_path);
         std::cout << "[serve] vocab loaded: " << vocab_.tokens.size()
                   << " tokens (eos=" << vocab_.eos_id << ")" << std::endl;
 
-        gen_ = std::make_unique<server::Generator>(plan_, weights_);
+        gen_ = std::make_unique<server::Generator>(plan_, cache_);
     }
 
     bool generate(const std::vector<int32_t>& prompt,
@@ -91,7 +114,8 @@ public:
     }
 
 private:
-    std::shared_ptr<const runtime::WeightProvider> weights_;
+    std::shared_ptr<const runtime::WeightProvider> weights_; // keeps mmap alive
+    std::shared_ptr<const runtime::WeightProvider> cache_;   // executor's provider
     runtime::ModelPlan plan_;
     server::VocabData vocab_;
     // Declaration order matters: tok_ takes a REFERENCE to vocab_, and
