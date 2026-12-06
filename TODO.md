@@ -324,6 +324,13 @@ Measured facts (this box: Ryzen 9 9950X3D, 32 threads, 62 GB RAM, zram 120 G):
 `NEURALIX_TEST_GGUF=...`); each P0/P1 fix lands with a before/after number + 24/24
 ctest green; no regression in output quality (logit sanity vs golden).
 
+**Recorded baseline (2026-12-06, build-m59, cold 4-token forward)**:
+`525.082 s` (~8.75 min) — provider cache hits=4353 misses=899. Note the serving
+path uses QuantDequantCache (not this provider LRU), so the 899-miss thrash here
+UNDERSTATES the server's 27 GB VmSwap. The 899 misses are the expert-stack
+dequantizations that don't fit — exactly what P0-a removes. This is the number
+every P0/P1 fix must beat; target order: P0-a first (kill misses+swap), then P0-b.
+
 ---
 
 
