@@ -124,49 +124,56 @@ void GGUFWeightProvider::evict_if_needed() const {
 
 const float* GGUFWeightProvider::get_tensor(const std::string& name,
                                             size_t& rows, size_t& cols) const {
-    // Cache hit?
-    auto it = cache_.find(name);
-    if (it != cache_.end()) {
-        ++cache_hits_;
-        touch(name);
-        rows = it->second.rows;
-        cols = it->second.cols;
-        return it->second.data.data();
+    const float* data = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        // Cache hit?
+        auto it = cache_.find(name);
+        if (it != cache_.end()) {
+            ++cache_hits_;
+            touch(name);
+            rows = it->second.rows;
+            cols = it->second.cols;
+            return it->second.data.data();
+        }
+
+        // Miss: dequantize from the mmap (under the lock — correctness over
+        // throughput; steady state is hits, and dequant is CPU-bound anyway
+        // so lock contention is not the bottleneck).
+        ++cache_misses_;
+        auto iit = index_.find(name);
+        if (iit == index_.end()) {
+            throw std::runtime_error("GGUFWeightProvider: tensor not found: " + name);
+        }
+
+        auto d = dequantize(*iit->second);
+
+        // Shape: recompute the same [rows, cols] the dequantizer used.
+        const gguf::TensorInfo& info = *iit->second;
+        if (info.dimensions.size() == 1) {
+            rows = 1;
+            cols = info.dimensions[0];
+        } else if (info.dimensions.size() == 2) {
+            rows = info.dimensions[0];
+            cols = info.dimensions[1];
+        } else if (info.dimensions.size() == 3) {
+            rows = info.dimensions[0] * info.dimensions[1];
+            cols = info.dimensions[2];
+        } else {
+            throw std::runtime_error("get_tensor: unsupported rank for " + name);
+        }
+
+        const size_t bytes = d.size() * sizeof(float);
+        CacheEntry entry{name, std::move(d), rows, cols, ++tick_};
+        cache_.emplace(name, std::move(entry));
+        cache_bytes_ += bytes;
+        lru_order_.push_back(name);
+        evict_if_needed();
+
+        auto cit = cache_.find(name);
+        data = cit->second.data.data();
     }
-
-    // Miss: dequantize from the mmap.
-    ++cache_misses_;
-    auto iit = index_.find(name);
-    if (iit == index_.end()) {
-        throw std::runtime_error("GGUFWeightProvider: tensor not found: " + name);
-    }
-
-    auto data = dequantize(*iit->second);
-
-    // Shape: recompute the same [rows, cols] the dequantizer used.
-    const gguf::TensorInfo& info = *iit->second;
-    if (info.dimensions.size() == 1) {
-        rows = 1;
-        cols = info.dimensions[0];
-    } else if (info.dimensions.size() == 2) {
-        rows = info.dimensions[0];
-        cols = info.dimensions[1];
-    } else if (info.dimensions.size() == 3) {
-        rows = info.dimensions[0] * info.dimensions[1];
-        cols = info.dimensions[2];
-    } else {
-        throw std::runtime_error("get_tensor: unsupported rank for " + name);
-    }
-
-    const size_t bytes = data.size() * sizeof(float);
-    CacheEntry entry{name, std::move(data), rows, cols, ++tick_};
-    cache_.emplace(name, std::move(entry));
-    cache_bytes_ += bytes;
-    lru_order_.push_back(name);
-    evict_if_needed();
-
-    auto cit = cache_.find(name);
-    return cit->second.data.data();
+    return data;
 }
 
 // M5.9 P0-a: expert planes via the shared strided-decode plane cache.

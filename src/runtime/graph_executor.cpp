@@ -1,5 +1,6 @@
 #include "runtime/graph_executor.hpp"
 #include "runtime/hc_cpu.hpp"
+#include "runtime/thread_pool.hpp"
 #include "kernels/quant/dequant_cpu.hpp"
 #include "kernels/moe/moe_router.hpp"
 #include "kernels/norm/norm_activations.hpp"
@@ -26,6 +27,31 @@ namespace {
 const float* fetch_matrix(const WeightProvider& w, const std::string& name,
                           size_t& rows, size_t& cols) {
     return w.get_tensor(name, rows, cols);
+}
+
+// M5.9 P0-b: parallel GEMV over the OUTPUT dimension. Every output o is an
+// independent dot product (fixed inner-loop order) and threads write DISJOINT
+// out[o] slices -> bitwise-identical to the sequential loop (determinism
+// test enforces). Static chunking in ThreadPool keeps the split stable.
+//   gemv:      out[o] = sum_i x[i] * W[i*C + o]
+//   gemv_acc:  out[o] += scale * (sum_i x[i] * W[i*C + o])   (out pre-zeroed)
+void gemv_range(const float* x, const float* W, int C, float* out,
+                uint64_t b, uint64_t e, float scale, bool accumulate) {
+    for (uint64_t o = b; o < e; ++o) {
+        float acc = 0.0f;
+        for (int i = 0; i < C; ++i) {
+            acc += x[i] * W[(size_t)i * C + o];
+        }
+        if (accumulate) out[o] += scale * acc;
+        else out[o] = scale * acc;
+    }
+}
+
+void parallel_gemv(const float* x, const float* W, int C, float* out,
+                   int n_out, float scale = 1.0f, bool accumulate = false) {
+    pool().parallel_for(0, (uint64_t)n_out, 32, [&](uint64_t b, uint64_t e) {
+        gemv_range(x, W, C, out, b, e, scale, accumulate);
+    });
 }
 } // namespace
 
@@ -121,13 +147,9 @@ bool GraphExecutor::run_recurrent_block(int il, const float* mixed, float* out, 
     std::vector<float> qkvz((size_t)n_tokens * (conv_ch + plan_.ssm_inner));
     for (int t = 0; t < n_tokens; ++t) {
         // W^T * x -> out (matmul: mixed[t] * W_qkvz -> qkvz[t])
-        for (int o = 0; o < conv_ch + plan_.ssm_inner; ++o) {
-            float acc = 0.0f;
-            for (int i = 0; i < n_embd; ++i) {
-                acc += mixed[t * n_embd + i] * w_qkvz[(size_t)i * (conv_ch + plan_.ssm_inner) + o];
-            }
-            qkvz[t * (conv_ch + plan_.ssm_inner) + o] = acc;
-        }
+        parallel_gemv(mixed + (size_t)t * n_embd, w_qkvz, conv_ch + plan_.ssm_inner,
+                      qkvz.data() + (size_t)t * (conv_ch + plan_.ssm_inner),
+                      conv_ch + plan_.ssm_inner);
     }
 
     // z is the last ssm_inner dims of EACH token's qkvz row.
@@ -135,13 +157,15 @@ bool GraphExecutor::run_recurrent_block(int il, const float* mixed, float* out, 
     const float* z = qkvz.data() + conv_ch; // token t's z at z[t*qkvz_stride + ...]
     // qkv holds the conv input for ALL tokens: [n_tokens, conv_ch].
     std::vector<float> qkv((size_t)n_tokens * conv_ch);
+    // P0-b: w_conv fetch hoisted OUT of the token loop (was re-fetched per
+    // token — provider cache churn; result identical).
+    size_t w_conv_r, w_conv_c; const float* w_conv = fetch_matrix(*weights_, prefix + ".ssm_conv1d.weight", w_conv_r, w_conv_c);
     for (int t = 0; t < n_tokens; ++t) {
         std::memcpy(qkv.data() + (size_t)t * conv_ch,
                     qkvz.data() + (size_t)t * qkvz_stride, conv_ch * sizeof(float));
         // conv1d: depthwise, kernel [conv_k, conv_ch], applied to the last conv_k-1 tokens.
         // For simplicity in this CPU reference, we pad the sequence with zeros at the start.
         // (Real implementation: conv_states carry history across calls.)
-        size_t w_conv_r, w_conv_c; const float* w_conv = fetch_matrix(*weights_, prefix + ".ssm_conv1d.weight", w_conv_r, w_conv_c);
         std::vector<float> conv_out(conv_ch);
         for (int c = 0; c < conv_ch; ++c) {
             float acc = 0.0f;
@@ -186,13 +210,10 @@ bool GraphExecutor::run_recurrent_block(int il, const float* mixed, float* out, 
         // Beta and alpha (per v-head).
         size_t w_beta_alpha_r, w_beta_alpha_c; const float* w_beta_alpha = fetch_matrix(*weights_, prefix + ".ssm_beta_alpha.weight", w_beta_alpha_r, w_beta_alpha_c);
         std::vector<float> beta_alpha(2 * h_v);
+        parallel_gemv(mixed + (size_t)t * n_embd, w_beta_alpha, 2 * h_v,
+                      beta_alpha.data(), h_v);
         for (int h = 0; h < h_v; ++h) {
-            float acc = 0.0f;
-            for (int i = 0; i < n_embd; ++i) {
-                acc += mixed[t * n_embd + i] * w_beta_alpha[(size_t)i * 2 * h_v + h];
-            }
-            beta_alpha[h] = acc;
-            beta_alpha[h + h_v] = acc; // alpha = beta (simplified mock; real uses ssm_dt.bias + softplus)
+            beta_alpha[h + h_v] = beta_alpha[h]; // alpha = beta (simplified mock; real uses ssm_dt.bias + softplus)
         }
 
         // sigmoid(beta)
@@ -241,13 +262,7 @@ bool GraphExecutor::run_recurrent_block(int il, const float* mixed, float* out, 
 
         // ssm_out: [ssm_inner, n_embd] matmul.
         size_t w_ssm_out_r, w_ssm_out_c; const float* w_ssm_out = fetch_matrix(*weights_, prefix + ".ssm_out.weight", w_ssm_out_r, w_ssm_out_c);
-        for (int o = 0; o < n_embd; ++o) {
-            float acc = 0.0f;
-            for (int i = 0; i < plan_.ssm_inner; ++i) {
-                acc += attn_head[i] * w_ssm_out[(size_t)i * n_embd + o];
-            }
-            out[t * n_embd + o] = acc;
-        }
+        parallel_gemv(attn_head, w_ssm_out, n_embd, out + (size_t)t * n_embd, n_embd);
     }
 
     return true;
@@ -501,36 +516,23 @@ bool GraphExecutor::run_moe_ffn(int il, const float* mixed, float* out, int n_to
             size_t p_r = 0, p_c = 0;
             const float* w_gate = weights_->get_expert_plane(prefix + ".ffn_gate_exps.weight", e, p_r, p_c);
             std::vector<float> gate_out(expert_ffn), up_out(expert_ffn);
-            for (int f = 0; f < expert_ffn; ++f) {
-                float acc_g = 0.0f;
-                for (int i = 0; i < n_embd; ++i) {
-                    acc_g += mixed[t * n_embd + i] * w_gate[(size_t)i * expert_ffn + f];
-                }
-                gate_out[f] = acc_g;
-            }
+            parallel_gemv(mixed + (size_t)t * n_embd, w_gate, expert_ffn,
+                          gate_out.data(), expert_ffn);
 
             // up: [n_embd, expert_ffn] plane of ffn_up_exps — fetched AFTER
             // gate_out is fully computed (gate plane pointer may be reused).
             const float* w_up = weights_->get_expert_plane(prefix + ".ffn_up_exps.weight", e, p_r, p_c);
-            for (int f = 0; f < expert_ffn; ++f) {
-                float acc_u = 0.0f;
-                for (int i = 0; i < n_embd; ++i) {
-                    acc_u += mixed[t * n_embd + i] * w_up[(size_t)i * expert_ffn + f];
-                }
-                up_out[f] = acc_u;
-            }
+            parallel_gemv(mixed + (size_t)t * n_embd, w_up, expert_ffn,
+                          up_out.data(), expert_ffn);
             kernels::silu(gate_out.data(), gate_out.data(), expert_ffn);
             for (int f = 0; f < expert_ffn; ++f) gate_out[f] *= up_out[f];
 
             // down: [expert_ffn, n_embd] plane of ffn_down_exps [expert_ffn, n_embd, n_experts]
+            // accumulate=true into the pre-zeroed out (experts run SEQUENTIALLY,
+            // each call writes disjoint o slices -> deterministic).
             const float* w_down = weights_->get_expert_plane(prefix + ".ffn_down_exps.weight", e, p_r, p_c);
-            for (int o = 0; o < n_embd; ++o) {
-                float acc = 0.0f;
-                for (int f = 0; f < expert_ffn; ++f) {
-                    acc += gate_out[f] * w_down[(size_t)f * n_embd + o];
-                }
-                out[t * n_embd + o] += w * acc;
-            }
+            parallel_gemv(gate_out.data(), w_down, n_embd,
+                          out + (size_t)t * n_embd, n_embd, w, /*accumulate=*/true);
         }
     }
 
@@ -598,16 +600,13 @@ bool GraphExecutor::run_final_mixer(const float* res, float* logits, int n_token
     scratch_hc_.resize(p.hc_dim() * 2 + (size_t)p.low_rank);
     hc_mix_final(res, w_norm, w_down, w_up, mixed.data(), n_tokens, p, scratch_hc_.data());
 
-    // output: [n_embd, vocab] matmul.
+    // output: [n_embd, vocab] matmul. P0-b: parallel over vocab (disjoint
+    // writes, bitwise-identical); 248K x 2048 MACs per token is the single
+    // biggest GEMV in the model.
     size_t w_out_r, w_out_c; const float* w_out = fetch_matrix(*weights_, "output.weight", w_out_r, w_out_c);
     for (int t = 0; t < n_tokens; ++t) {
-        for (int v = 0; v < plan_.vocab; ++v) {
-            float acc = 0.0f;
-            for (int i = 0; i < plan_.n_embd; ++i) {
-                acc += mixed[t * plan_.n_embd + i] * w_out[(size_t)i * plan_.vocab + v];
-            }
-            logits[t * plan_.vocab + v] = acc;
-        }
+        parallel_gemv(mixed.data() + (size_t)t * plan_.n_embd, w_out, plan_.vocab,
+                      logits + (size_t)t * plan_.vocab, plan_.vocab);
     }
 
     return true;

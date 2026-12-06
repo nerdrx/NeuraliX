@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -26,7 +27,11 @@ namespace neuralix::runtime {
 //   - 1-D tensors (norms, biases) are returned as [1, len].
 //   - The executor's fetch_matrix / get_tensor_1d call sites expect this layout.
 //
-// Thread safety: not thread-safe (single-threaded CPU inference only).
+// Thread safety: the LRU bookkeeping (cache_/lru_order_/tick_/counters) is
+// guarded by a mutex so the P0-b worker pool can call get_tensor from
+// several threads during the first forward. Misses dequantize under the
+// lock (correctness over throughput; steady state is all hits). The mmap
+// itself is PROT_READ and shared safely.
 class GGUFWeightProvider : public WeightProvider {
 public:
     // Open + parse the GGUF header (mmap is lazy; data pages fault on first touch).
@@ -71,6 +76,7 @@ private:
     std::unordered_map<std::string, const gguf::TensorInfo*> index_;  // name -> info
     mutable std::unordered_map<std::string, CacheEntry> cache_;
     mutable std::vector<std::string> lru_order_;  // front = LRU, back = MRU
+    mutable std::mutex mu_;                       // guards everything mutable
     mutable uint64_t tick_ = 0;
     mutable size_t cache_bytes_ = 0;
     mutable size_t cache_hits_ = 0;
