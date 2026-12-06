@@ -59,8 +59,13 @@ All on gfx1100, FP32 accumulate, deterministic output order:
   expert gate 4.8x, expert down 13x, logits head **44.1x** (777 GB/s).
   Gotcha: pin fmaf on both sides of any CPU/GPU comparison — compiler
   contraction policies differ (details in commit message + bench log).
-- M6.2: dense-weight offload path + executor backend selector.
-- M6.3: expert planes on GPU (dequant kernels) + hip_moe_gate_up_down.
+- **M6.2 DONE (04b6a8a)**: GemvBackend hook in the executor header +
+  HipGemvBackend (device-resident weight LRU, 0.28 ms hit-path). 20/20
+  integration checks on the XTX beside the live server (~150 MB peak).
+  Bug of the day: implicit move ctor on a raw-pointer RAII wrapper
+  double-owns the buffer — needs source-nulling move (skill updated).
+- M6.3: expert planes on GPU (dequant kernels) + hip_moe_gate_up_down
+  + attach HipGemvBackend inside GraphExecutor for real forwards.
 - M6.4: TTFT/TPS benchmark matrix (CPU-only / partial / full) + docs.
 
 ## Risks / gotchas
