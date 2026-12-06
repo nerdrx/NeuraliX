@@ -1,6 +1,9 @@
 # NeuraliX M5.6 — Live Status & Dashboard
 
-**Status**: PLANNED v2 (2026-12-06) — not started. Plan committed before code, per user request.
+**Status**: SHIPPED v2 (2026-12-06) — implemented, tested, live-verified.
+Deviations: routes registered in the serve tool instead of api_server (less invasive;
+api_server only gained the cancel channel); CacheModule reads the live cache's
+atomics directly via RealBackend::weight_cache(). Plan committed before code, per user request.
 v2 adds a modular provider architecture + the features a real serving dashboard needs
 (cancel, history, throughput sparkline, system/error visibility).
 **Motivation**: the first real-model request has no ETA, no progress %, and no way to see
@@ -167,12 +170,12 @@ actually no contention at all; atomics are belt-and-braces for future worker poo
 ## Sequencing (this session, while the real-model request grinds)
 
 1. [x] Commit plan v2 (this file) — BEFORE any code beyond the atomic-stats prep.
-2. [ ] `status.hpp` (StatusModule/StatusRegistry/ServerStatus/ProgressHook) +
+2. [x] `status.hpp` (StatusModule/StatusRegistry/ServerStatus/ProgressHook) +
        registry assembly + page shell; unit tests for registry merge + dummy module; commit.
-3. [ ] Modules TU (Request/Cache/System/History/Throughput/Error/Info); commit.
-4. [ ] Generator ProgressHook + cancel flag; api_server wiring (state fill, history,
+3. [x] Modules TU (Request/Cache/System/History/Throughput/Error/Info); commit.
+4. [x] Generator ProgressHook + cancel flag; api_server wiring (state fill, history,
        errors, `/status` + `/` routes); tests; commit.
-5. [ ] Serve-tool wiring + CMake version define; live check on a NEW port (don't
+5. [x] Serve-tool wiring + CMake version define; live check on a NEW port (don't
        touch the in-flight server); commit.
 6. [ ] TODO.md M5.6 + tracker; push.
 
