@@ -20,6 +20,11 @@
 // (matmul directly on IQ4/Q4_K blocks, no FP32 materialization at all).
 #pragma once
 
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <string>
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -51,12 +56,17 @@ public:
     const float* get_tensor(const std::string& name, size_t& rows, size_t& cols) const override;
 
     // Stats for diagnostics / /metrics.
-    size_t hits() const { return hits_; }
-    size_t misses() const { return misses_; }
-    size_t evictions() const { return evictions_; }
-    size_t big_bytes() const { return big_bytes_; }
-    size_t small_bytes() const { return small_bytes_; }
+    size_t big_bytes() const { return big_bytes_.load(); }
+    size_t small_bytes() const { return small_bytes_.load(); }
     size_t capacity_bytes() const { return big_cap_ + small_cap_; }
+
+    // Byte counters are updated from get_tensor (const) — atomics keep the
+    // status endpoint lock-free reads safe. (ticks_ likewise.)
+    mutable std::atomic<uint64_t> big_bytes_{0};
+    mutable std::atomic<uint64_t> small_bytes_{0};
+    mutable std::atomic<uint64_t> hits_{0};
+    mutable std::atomic<uint64_t> misses_{0};
+    mutable std::atomic<uint64_t> evictions_{0};
 
 private:
     struct Entry {
@@ -72,9 +82,7 @@ private:
     const gguf::GGUFFile& file_;
     mutable std::unordered_map<std::string, Entry> cache_;
     mutable std::vector<std::string> lru_; // front = LRU, back = MRU (all entries)
-    mutable uint64_t tick_ = 0;
-    mutable size_t big_bytes_ = 0, small_bytes_ = 0;
-    mutable size_t hits_ = 0, misses_ = 0, evictions_ = 0;
+    mutable std::atomic<uint64_t> tick_{0};
     size_t big_cap_, small_cap_;
 };
 
