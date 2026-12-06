@@ -1,0 +1,70 @@
+# M6 GPU Path — Hardware Readiness & Plan (2026-12-06)
+
+## Hardware (verified on-host)
+
+| Device | Role | VRAM | Status |
+|---|---|---|---|
+| RX 7900 XTX (Navi 31, gfx1100) | primary compute | 24 GB | **25.1/24.0 GB used** — currently serving llama-server; ~free once stopped |
+| Vega 10 (gfx900, 8 GB) | spare / offload | 8 GB | 5.8 GB used, older ISA — not worth targeting first |
+
+- ROCm: **7.2** (`hipcc` HIP 7.2.53211, AMD clang 24) — OK.
+- Host RAM: 62 GB (43 used, 8 free, 11 buff/cache). Tight — a 33 GB GGUF mmap
+  + plane cache is fine, but do NOT load a second copy into RAM.
+
+## Verdict
+
+**33 GB GGUF does NOT fit in 24 GB VRAM.** Options, in order of preference:
+
+1. **Partial offload (recommended)**: keep expert stacks in the mmap / plane
+   cache on the host; move dense weights (embeddings, attention, router,
+   output head — roughly the ~6 GB non-expert set) to the 7900 XTX. The
+   biggest CPU costs (logits head GEMV, attention GEMVs) are dense and
+   offload cleanly. Experts stay on the CPU path (P0-a4 grouped decode +
+   parallel GEMV already optimized them).
+2. **IQ2/IQ3 re-quant** of experts if full offload is ever required
+   (quality loss; not recommended for this model).
+3. **gfx900 spare GPU**: skip for now — wrong architecture for our kernels
+   and only 8 GB.
+
+## Kernel skeletons (first M6 PR)
+
+All on gfx1100, FP32 accumulate, deterministic output order:
+
+- `hip_gemv`: out[o] = sum_i x[i] * W[i*C + o] — one workgroup per 64
+  output rows, x in LDS, W streamed. This replaces `parallel_gemv` for any
+  tensor resident on GPU.
+- `hip_dequant_iq4xs_plane` / `hip_dequant_q4_k_plane`: strided single-expert
+  plane decode (port of `dequant_expert_plane`, bit-exact FP32 out). Enables
+  offloading experts later without a CPU->GPU plane transfer of 4 MB.
+- `hip_moe_gate_up_down`: fused per-expert gate/up/silu/mul/down for ONE
+  token — the MoE hot loop as a single kernel launch per expert.
+- Host-side dispatch: `GpuBackend` implementing the existing
+  `WeightProvider`-adjacent interface; executor gains a `backend` selector
+  so synthetic/CPU tests stay bit-identical (no GPU in tests).
+
+## Determinism & testing
+
+- Keep the CPU path as the reference: every HIP kernel gets a unit test
+  comparing against its CPU twin on random data (tolerance: FP32 reordering
+  -> relative 1e-4, or bitwise if accumulation order is preserved —
+  preserve order where cheap).
+- Executor-level: `forward_backend=cpu|gpu` producing logits within the
+  tolerance above, on a small synthetic plan (CI without a GPU skips).
+
+## Milestones
+
+- M6.0 (this doc): readiness verified.
+- M6.1: hip_gemv + tests, bench vs CPU parallel_gemv (target: >4x on logits head).
+- M6.2: dense-weight offload path + executor backend selector.
+- M6.3: expert planes on GPU (dequant kernels) + hip_moe_gate_up_down.
+- M6.4: TTFT/TPS benchmark matrix (CPU-only / partial / full) + docs.
+
+## Risks / gotchas
+
+- llama-server occupying the XTX — partial offload needs ~6-8 GB; coordinate
+  with whatever is running (currently the user's live model server).
+- Host RAM headroom for page cache is thin (8 GB free); the mmap relies on
+  the kernel reclaiming pages — measure, don't assume.
+- IQ4_XS block decode on GPU: 136-byte blocks, awkward vectorization; port
+  carefully from the scalar CPU reference, verify bit-exact first, optimize
+  second.
