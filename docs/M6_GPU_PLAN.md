@@ -54,7 +54,11 @@ All on gfx1100, FP32 accumulate, deterministic output order:
 ## Milestones
 
 - M6.0 (this doc): readiness verified.
-- M6.1: hip_gemv + tests, bench vs CPU parallel_gemv (target: >4x on logits head).
+- **M6.1 DONE (d7c8d79)**: hip_gemv + bitwise-exact test + bench.
+  Results vs CPU twin (XTX, gfx1100, under concurrent llama-server):
+  expert gate 4.8x, expert down 13x, logits head **44.1x** (777 GB/s).
+  Gotcha: pin fmaf on both sides of any CPU/GPU comparison — compiler
+  contraction policies differ (details in commit message + bench log).
 - M6.2: dense-weight offload path + executor backend selector.
 - M6.3: expert planes on GPU (dequant kernels) + hip_moe_gate_up_down.
 - M6.4: TTFT/TPS benchmark matrix (CPU-only / partial / full) + docs.
