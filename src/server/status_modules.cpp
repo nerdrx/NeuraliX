@@ -1,5 +1,7 @@
 #include "server/status_modules.hpp"
 
+#include <string>
+
 #include "runtime/quant_cache.hpp"
 #include "server/json.hpp"
 
@@ -38,10 +40,14 @@ double elapsed_sec(const std::chrono::steady_clock::time_point& start) {
     return std::chrono::duration<double>(d).count();
 }
 
-// Panel wrapper: id="mod-<name>" so the shell's poller finds it.
+// Panel wrapper: id="mod-<name>" so the shell's poller finds it; the
+// optional `area` is a CSS grid-area id from the shell's fixed layout
+// (request/throughput/server/cache/log/errors/build) — M5.9 predictability:
+// every panel has ONE deterministic home, no auto-flow drift.
 std::string panel(const std::string& name, const std::string& title,
-                  const std::string& body) {
-    return "<div class=\"panel\" id=\"mod-" + name + "\"><h2>" + title +
+                  const std::string& body, const std::string& area = std::string()) {
+    std::string style = area.empty() ? std::string() : " style=\"grid-area:" + area + "\"";
+    return "<div class=\"panel\"" + style + " id=\"mod-" + name + "\"><h2>" + title +
            "</h2>" + body + "</div>\n";
 }
 
@@ -133,7 +139,7 @@ public:
             "el.querySelector('#rq-tps').textContent=d.tok_per_sec>0?d.tok_per_sec.toFixed(2)+' tok/s':'—';"
             "el.querySelector('#rq-eta').textContent=d.eta_sec!=null?('est. '+Math.ceil(d.eta_sec)+'s'):'—';"
             "};</script>";
-        return panel("request", "Current request", body);
+        return panel("request", "Current request", body, "request");
     }
 
 private:
@@ -175,7 +181,7 @@ public:
             "el.querySelector('#ca-hm').textContent=d.hits+' / '+d.misses;"
             "el.querySelector('#ca-ev').textContent=d.evictions;"
             "};</script>";
-        return panel("cache", "Dequant cache", body);
+        return panel("cache", "Dequant cache", body, "cache");
     }
 
 private:
@@ -231,7 +237,7 @@ public:
             "el.querySelector('#sy-ptok').textContent=(d.prompt_tokens_total||0).toLocaleString();"
             "el.querySelector('#sy-gtok').textContent=(d.tokens_total||0).toLocaleString();"
             "};</script>";
-        return panel("system", "Server", body);
+        return panel("system", "Server", body, "server");
     }
 
 private:
@@ -295,7 +301,7 @@ public:
             "+'<td>'+r.latency_sec.toFixed(1)+'s</td></tr>';});"
             "el.querySelector('#hi-body').innerHTML=rows.join('');"
             "};</script>";
-        return panel("history", "Request log", body);
+        return panel("history", "Request log", body, "log");
     }
 
 private:
@@ -333,7 +339,7 @@ public:
             "el.querySelector('#tp-spark').textContent=bars;"
             "el.querySelector('#tp-cur').textContent=(d.length?d[d.length-1]:0).toFixed(2)+' tok/s';"
             "};</script>";
-        return panel("throughput", "Throughput (tok/s)", body);
+        return panel("throughput", "Throughput (tok/s)", body, "throughput");
     }
 
 private:
@@ -372,7 +378,7 @@ public:
             "return '<div class=\\\"err\\\">#'+e.request_id+': '+e.message+'</div>';"
             "}).join('');"
             "};</script>";
-        return panel("errors", "Recent errors", body);
+        return panel("errors", "Recent errors", body, "errors");
     }
 
 private:
@@ -401,7 +407,7 @@ public:
             "<div class=\"kv\"><span>model</span><b>" + esc(st_->model_name) + "</b></div>"
             "<div class=\"kv\"><span>path</span><b class=\"dim\">" +
             esc(st_->model_path) + "</b></div>";
-        return panel("info", "Build", body);
+        return panel("info", "Build", body, "build");
     }
 
 private:

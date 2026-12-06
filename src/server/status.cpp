@@ -90,17 +90,35 @@ std::string page_shell() {
          margin:0; padding:24px; }
   h1 { font-size:18px; color:#58a6ff; margin:0 0 4px; }
   .sub { color:#8b949e; font-size:12px; margin-bottom:20px; }
-  .grid { display:grid; gap:16px;
-          grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));
-          align-items:start; }
+  /* M5.9 fixed layout: every panel has a deterministic grid-area (set by
+     each module's panel(..., area) call). Predictable positions, no
+     auto-flow drift, the request log gets the full-width primary row so
+     its 10 columns are never cut. Grid children keep min-width:0 +
+     overflow containment so nothing can blow out the page. */
+  .grid { display:grid; gap:16px; align-items:stretch;
+          grid-template-columns:repeat(12, minmax(0,1fr));
+          grid-template-areas:
+            "request request request throughput throughput server server server cache cache cache cache"
+            "log log log log log log log log log log log log"
+            "errors errors errors errors build build build build build build build build"; }
+  #mod-request    { grid-area:request; }
+  #mod-throughput { grid-area:throughput; }
+  #mod-server     { grid-area:server; }
+  #mod-cache      { grid-area:cache; }
+  #mod-history    { grid-area:log; }
+  #mod-errors     { grid-area:errors; }
+  #mod-info       { grid-area:build; }
   .panel { background:#161b22; border:1px solid #30363d; border-radius:8px;
-           padding:16px; min-width:0; overflow:hidden; }
-  .panel h2 { font-size:13px; text-transform:uppercase; letter-spacing:.08em;
-              color:#8b949e; margin:0 0 12px; }
-  .bar { background:#21262d; border-radius:4px; height:14px; overflow:hidden; }
+           padding:16px; min-width:0; overflow:hidden;
+           display:flex; flex-direction:column; }
+  .panel h2 { font-size:12px; text-transform:uppercase; letter-spacing:.08em;
+              color:#8b949e; margin:0 0 12px; padding-bottom:8px;
+              border-bottom:1px solid #21262d; }
+  .panel > :last-child { margin-top:auto; }
+  .bar { background:#21262d; border-radius:4px; height:10px; overflow:hidden; }
   .bar-fill { background:linear-gradient(90deg,#1f6feb,#58a6ff); height:100%;
               width:0%; transition:width .4s; }
-  .kv { display:flex; justify-content:space-between; gap:12px; padding:2px 0;
+  .kv { display:flex; justify-content:space-between; gap:12px; padding:3px 0;
         font-variant-numeric:tabular-nums; }
   .kv > span { flex:0 0 auto; color:#8b949e; }
   .kv > b { flex:0 1 auto; min-width:0; color:#e6edf3; font-weight:600;
@@ -112,12 +130,19 @@ std::string page_shell() {
   .tablewrap { overflow-x:auto; max-width:100%; }
   table { width:100%; border-collapse:collapse; font-size:12px;
           white-space:nowrap; }
-  td,th { text-align:left; padding:3px 6px; border-bottom:1px solid #21262d; }
+  th { color:#8b949e; font-weight:600; text-transform:uppercase;
+       font-size:11px; letter-spacing:.05em; }
+  td,th { text-align:left; padding:5px 8px; border-bottom:1px solid #21262d; }
+  tbody tr:hover { background:#1c2129; }
   .spark { font-family:monospace; white-space:pre; color:#58a6ff;
            max-width:100%; overflow:hidden; }
-  @media (max-width:720px) {
+  /* Narrow: stack everything, one card per row, natural height. */
+  @media (max-width:900px) {
     body { padding:12px; }
-    .grid { grid-template-columns:1fr; }
+    .grid { grid-template-columns:1fr;
+            grid-template-areas:"request" "throughput" "server" "cache"
+                                "log" "errors" "build"; }
+    .panel { overflow:visible; }
   }
 </style>
 </head>
