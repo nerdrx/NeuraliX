@@ -400,8 +400,8 @@ every P0/P1 fix must beat; target order: P0-a first (kill misses+swap), then P0-
 
 ## Progress Tracker
 
-**Current Milestone**: M5 (Serving)  
-**Status**: M1-M4 CPU-verified ✅, M5 serving layer complete (5.0-5.5) 🟡 first real completion in flight  
+**Current Milestone**: M6 (Integration & Tuning)  
+**Status**: M1-M5 complete ✅ (first real completion in flight, CPU-slow); M6 GPU MoE path verified live 🟡  
 **Last Updated**: 2026-12-06
 
 | Milestone | Status | Tests Passing | Notes |
@@ -411,7 +411,7 @@ every P0/P1 fix must beat; target order: P0-a first (kill misses+swap), then P0-
 | M3: Core Kernels | 🟡 CPU refs complete | 10/10 suites | Dequant bit-exact vs llama.cpp (9/9); MoE router + norms + DeltaNet + IMROPE RoPE + FSA/lightning-indexer verified (transcribed from llama.cpp ops.cpp/qwen4exp.cpp); HIP GPU ports pending (M6 gate) |
 | M4: Runtime | 🟡 4.1 CPU verified | 14/14 suites | model_plan + hc_cpu + graph executor + REAL-weight 41-block forward verified; FSA-in-executor + 4.2-4.5 at M6 gate |
 | M5: Serving | ✅ Layer complete + dashboard | 24/24 suites | 5.0-5.5 complete; 5.6 dashboard + M5.8 renderer fix & verbose request log (llama-swap style); first real completion in flight (CPU stateless)
-| M6: Integration | ⚪ Not Started | 0/4 | Requires GPU unlock |
+| M6: Integration | 🟡 In Progress | 25/25 suites | 6.0 readiness + 6.1 hip_gemv (44x logits GEMV) + 6.2/6.2b GemvBackend + 6.3 fused native-quant MoE (lane decoders bit-exact; live-verified: moe_calls=324 failures=0); KV-cache + attention offload + 6.4 benchmarks remain |
 
 ---
 

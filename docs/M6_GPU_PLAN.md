@@ -82,6 +82,34 @@ All on gfx1100, FP32 accumulate, deterministic output order:
   is a real C++ error); hipcc/lld won't link a g++ archive — split
   compile (hipcc) from link (g++ -lamdhip64); buffered requests outlive
   their client's timeout (use stream:true for long generations).
+- **M6.3 DONE (cb6557e, 832b16d, 1de777b, 890508f, 0a590d4)**: fused MoE on
+  the native interleaved-quant layout. KEY FINDING: E == QK_K == 256, so one
+  256-weight quant block covers ALL experts of one (i,f) position — routed
+  GEMV becomes a single-lane decode (~10 B of a block instead of a 1 GB FP32
+  plane). Lane decoders (IQ4_XS + Q4_K) bit-exact vs full CPU dequant on all
+  256 lanes; fused gate/up->silu->weighted-down kernel verified against a
+  CPU reference from the same bytes on real blk.0 geometry (scale-normalized
+  err 2.1e-06). Executor integration (890508f): `moe_ffn` virtual on
+  GemvBackend (default false), `get_tensor_raw` zero-copy span on
+  WeightProvider, per-token routing in run_moe_ffn with re-zero-on-fallback
+  (CPU down-stage accumulates). LOGITS FIX: the old n_tokens==1 gate never
+  fired in serving (generator sends full sequences) — now per-token.
+  Live verification (0a590d4, port 8096, --gpu-moe-gb 0.8):
+  moe_calls=324 moe_failures=0 — every MoE call on the GPU, real model.
+  Gotchas found live: (1) flag parsing through static_cast<size_t> truncated
+  0.8 GB budgets to 0 -> backend silently never attached (keep budgets
+  double-typed); (2) QuantDequantCache lacked the get_tensor_raw override ->
+  hook saw empty spans and silently stayed on CPU (EVERY WeightProvider
+  subclass must override raw access or the fast path dies invisibly);
+  (3) verification metric must be scale-normalized — per-element rel-err
+  explodes on catastrophic cancellation near zero; (4) added BackendStatusModule
+  (/status) exposing moe/gemv calls+failures so silent fallback is impossible.
+  Honest perf status: MoE offload works, but end-to-end is still CPU-bound
+  (attention/hc/router GEMVs + FP32 dequant thrash + O(n^2) recompute
+  re-uploading 41x435 MB per step). KV-cache (P1-b) is what converts this
+  into wall-clock wins; interleaved layout also means expert bytes can't be
+  sliced per selected expert — full triples move (device LRU thrashes at
+  <1 GB budgets; needs on-device repack or resident-epoch caching later).
 - M6.4: TTFT/TPS benchmark matrix (CPU-only / partial / full) + docs.
 
 ## Risks / gotchas
