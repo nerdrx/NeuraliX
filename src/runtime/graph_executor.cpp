@@ -503,25 +503,26 @@ bool GraphExecutor::run_moe_ffn(int il, const float* mixed, float* out, int n_to
                               sel_idx.data(), sel_w.data(), sel_p.data());
 
         // Expert GEMMs (simplified: for each selected expert, run gate/up -> silu -> down).
-        // M5.9 P0-a: expert planes are fetched ONE AT A TIME and consumed
-        // before the next fetch — the WeightProvider contract only guarantees
-        // the returned pointer until the next call (single-scratch default;
-        // plane-cache eviction). Old path materialized the full 1 GB FP32
-        // stack per tensor (132 GB across blocks -> 27 GB swap thrash).
+        // M5.9 P0-a: planes fetched from the bounded plane cache (never full
+        // 1 GB FP32 stacks). P0-a4: ALL experts for a token are fetched in
+        // ONE grouped provider call — cache-backed providers decode the union
+        // of missing planes in a single parallel scan of the quant blocks
+        // (8 experts = 1 pass over ~145MB instead of 8), and the returned
+        // pointer set is consumed before the next fetch (contract).
+        std::vector<int> sel_e(sel_idx.begin(), sel_idx.end());
+        std::vector<const float*> p_gate = weights_->get_expert_planes(prefix + ".ffn_gate_exps.weight", sel_e);
+        std::vector<const float*> p_up = weights_->get_expert_planes(prefix + ".ffn_up_exps.weight", sel_e);
+        std::vector<const float*> p_down = weights_->get_expert_planes(prefix + ".ffn_down_exps.weight", sel_e);
         for (int s = 0; s < expert_used; ++s) {
-            const int e = sel_idx[s];
             const float w = sel_w[s];
 
             // gate: [n_embd, expert_ffn] plane of ffn_gate_exps [n_embd, expert_ffn, n_experts]
-            size_t p_r = 0, p_c = 0;
-            const float* w_gate = weights_->get_expert_plane(prefix + ".ffn_gate_exps.weight", e, p_r, p_c);
+            const float* w_gate = p_gate[s];
             std::vector<float> gate_out(expert_ffn), up_out(expert_ffn);
             parallel_gemv(mixed + (size_t)t * n_embd, w_gate, expert_ffn,
                           gate_out.data(), expert_ffn);
 
-            // up: [n_embd, expert_ffn] plane of ffn_up_exps — fetched AFTER
-            // gate_out is fully computed (gate plane pointer may be reused).
-            const float* w_up = weights_->get_expert_plane(prefix + ".ffn_up_exps.weight", e, p_r, p_c);
+            const float* w_up = p_up[s];
             parallel_gemv(mixed + (size_t)t * n_embd, w_up, expert_ffn,
                           up_out.data(), expert_ffn);
             kernels::silu(gate_out.data(), gate_out.data(), expert_ffn);
@@ -530,7 +531,7 @@ bool GraphExecutor::run_moe_ffn(int il, const float* mixed, float* out, int n_to
             // down: [expert_ffn, n_embd] plane of ffn_down_exps [expert_ffn, n_embd, n_experts]
             // accumulate=true into the pre-zeroed out (experts run SEQUENTIALLY,
             // each call writes disjoint o slices -> deterministic).
-            const float* w_down = weights_->get_expert_plane(prefix + ".ffn_down_exps.weight", e, p_r, p_c);
+            const float* w_down = p_down[s];
             parallel_gemv(gate_out.data(), w_down, n_embd,
                           out + (size_t)t * n_embd, n_embd, w, /*accumulate=*/true);
         }

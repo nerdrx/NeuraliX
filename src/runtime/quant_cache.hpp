@@ -70,6 +70,13 @@ public:
     const float* get_expert_plane(const std::string& name, int expert,
                                   size_t& rows, size_t& cols) const override;
 
+    // M5.9 P0-a4: grouped multi-expert fetch — ONE parallel scan over the
+    // quant blocks fills all missing planes for the whole set.
+    std::vector<const float*> get_expert_planes(
+            const std::string& name, const std::vector<int>& experts) const override {
+        return plane_cache_.get_planes(file_, name, experts);
+    }
+
     // Stats for diagnostics / /metrics.
     size_t hits() const { return hits_.load(); }
     size_t misses() const { return misses_.load(); }

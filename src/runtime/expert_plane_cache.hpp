@@ -38,6 +38,18 @@ public:
     const float* get(const gguf::GGUFFile& file, const std::string& name,
                      int expert, size_t& rows, size_t& cols) const;
 
+    // M5.9 P0-a4: grouped fetch — returns one pointer per requested expert.
+    // Cached experts are hits; ALL missing planes are decoded in ONE grouped
+    // pass over the quant blocks (8 experts = 1 scan of ~145MB, not 8),
+    // parallelized across the runtime pool over disjoint block ranges
+    // (bitwise-identical contents for any split — blocks are independent).
+    // Pointer stability: valid until the next MISS on this cache (eviction
+    // may invalidate). Consume-before-next-miss is the executor contract.
+    // Unsupported quant types fall back to per-expert get().
+    std::vector<const float*> get_planes(const gguf::GGUFFile& file,
+                                         const std::string& name,
+                                         const std::vector<int>& experts) const;
+
     size_t hits() const { return hits_; }
     size_t misses() const { return misses_; }
     size_t bytes() const { return bytes_; }

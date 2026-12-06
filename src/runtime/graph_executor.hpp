@@ -70,6 +70,35 @@ public:
         return scratch_.data();
     }
 
+    // M5.9 P0-a4: grouped multi-expert fetch. Default copies each expert's
+    // plane out of the full tensor into its OWN slot of scratch_ (all slots
+    // valid until the next grouped call — unlike the single-plane default,
+    // which overwrites scratch_ every call). Cache-backed providers override
+    // with ONE grouped decode pass over the quant blocks.
+    virtual std::vector<const float*> get_expert_planes(
+            const std::string& name, const std::vector<int>& experts) const {
+        std::vector<const float*> out;
+        out.reserve(experts.size());
+        if (experts.empty()) return out;
+        size_t full_r = 0, full_c = 0;
+        const float* full = get_tensor(name, full_r, full_c);
+        if (full_c <= 1) throw std::runtime_error("get_expert_planes: not a stack: " + name);
+        for (int e : experts) {
+            if (e < 0 || static_cast<size_t>(e) >= full_c) {
+                throw std::runtime_error("get_expert_planes: expert " + std::to_string(e) +
+                                         " out of range [0," + std::to_string(full_c) + ") for " + name);
+            }
+        }
+        scratch_.assign(full_r * experts.size(), 0.0f); // full_r = d0*d1 = plane elems
+        for (size_t s = 0; s < experts.size(); ++s) {
+            float* dst = scratch_.data() + full_r * s;
+            const float* src = full + static_cast<size_t>(experts[s]);
+            for (size_t k = 0; k < full_r; ++k) dst[k] = src[k * full_c];
+            out.push_back(dst);
+        }
+        return out;
+    }
+
     // Convenience overload for 1-D vectors (norms, biases).
     const float* get_tensor_1d(const std::string& name, size_t& len) const {
         size_t r, c;

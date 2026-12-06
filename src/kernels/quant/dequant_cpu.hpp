@@ -66,4 +66,25 @@ void dequant_q4_k_block(const uint8_t* blk, float* y);   // 144 B -> 256 floats
 bool dequant_expert_plane(int type_id, const uint8_t* src, size_t d0, size_t d1,
                           size_t d2, int expert, float* out);
 
+// M5.9 P0-a4: GROUPED multi-expert plane decode — one scan of the quantized
+// blocks fills ALL requested expert planes (8 experts in 1 pass instead of
+// 8 passes over the same 145MB). Block b is independent of every other
+// block, so callers MAY split [0, d0*d1) into disjoint block ranges and run
+// them in parallel (see _range below) — plane CONTENTS are bitwise identical
+// regardless of the split (each block's decode is self-contained; writes go
+// to distinct planes). experts: expert indices, any order, duplicates
+// allowed (decoded once, written to each listed plane). out_ptrs[j] must
+// hold d0*d1 floats. Same type/d2 restrictions and return convention as
+// dequant_expert_plane.
+bool dequant_expert_planes(int type_id, const uint8_t* src, size_t d0, size_t d1,
+                           size_t d2, const int* experts, int n_experts,
+                           float** out_ptrs);
+
+// Block-range variant: decodes ONLY quant blocks [block_begin, block_end).
+// Parallel-safe: disjoint ranges write disjoint (block, expert) cells.
+bool dequant_expert_planes_range(int type_id, const uint8_t* src,
+                                 uint64_t block_begin, uint64_t block_end,
+                                 size_t d2, const int* experts, int n_experts,
+                                 float** out_ptrs);
+
 } // namespace neuralix::kernels

@@ -312,4 +312,41 @@ bool dequant_expert_plane(int type_id, const uint8_t* src, size_t d0, size_t d1,
     return false; // unsupported type for the plane path
 }
 
+// M5.9 P0-a4: grouped multi-expert decode. One pass over the quant blocks,
+// plucking element `e` for EVERY requested expert from each decoded block —
+// 8 routed experts cost 1 scan of 145MB instead of 8. Block-range variant
+// makes parallel execution trivially safe (disjoint blocks -> disjoint
+// (block, expert) cells; contents bitwise identical for any split).
+bool dequant_expert_planes_range(int type_id, const uint8_t* src,
+                                 uint64_t block_begin, uint64_t block_end,
+                                 size_t d2, const int* experts, int n_experts,
+                                 float** out_ptrs) {
+    if (d2 != QK_K) return false;                 // block-per-(i,f)-row mapping
+    if (!src || !experts || !out_ptrs || n_experts <= 0) return false;
+    for (int j = 0; j < n_experts; ++j) {
+        if (experts[j] < 0 || static_cast<size_t>(experts[j]) >= d2 || !out_ptrs[j]) {
+            return false;
+        }
+    }
+    float tmp[QK_K];
+    const size_t bb = (type_id == 23) ? 136 : (type_id == 12) ? 144 : 0;
+    if (bb == 0) return false; // unsupported type for the plane path
+    for (uint64_t b = block_begin; b < block_end; ++b) {
+        const uint8_t* blk = src + b * bb;
+        if (type_id == 23) dequant_iq4_xs_block(blk, tmp);
+        else                dequant_q4_k_block(blk, tmp);
+        for (int j = 0; j < n_experts; ++j) {
+            out_ptrs[j][b] = tmp[static_cast<size_t>(experts[j])];
+        }
+    }
+    return true;
+}
+
+bool dequant_expert_planes(int type_id, const uint8_t* src, size_t d0, size_t d1,
+                           size_t d2, const int* experts, int n_experts,
+                           float** out_ptrs) {
+    return dequant_expert_planes_range(type_id, src, 0, (uint64_t)d0 * d1, d2,
+                                       experts, n_experts, out_ptrs);
+}
+
 } // namespace neuralix::kernels

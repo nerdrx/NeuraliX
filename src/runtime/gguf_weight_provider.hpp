@@ -56,6 +56,13 @@ public:
     size_t cache_bytes() const { return cache_bytes_; }
     size_t cache_capacity() const { return cache_capacity_; }
 
+    // M5.9 P0-a4: grouped multi-expert fetch — delegates to the shared plane
+    // cache's grouped decode (ONE parallel scan fills all missing planes).
+    std::vector<const float*> get_expert_planes(
+            const std::string& name, const std::vector<int>& experts) const override {
+        return plane_cache_.get_planes(file_, name, experts);
+    }
+
 private:
     struct CacheEntry {
         std::string name;
