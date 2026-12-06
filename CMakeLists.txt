@@ -34,6 +34,26 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Werror -Wall -Wextra")
 set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
 set(CMAKE_CXX_FLAGS_DEBUG "-g -O0")
 
+# M5.9 CPU tuning (measured on Ryzen 9 9950X3D, Zen 5): the executor was
+# single-threaded scalar code touching 33 GB of weights per forward. Two
+# zero-risk knobs while the kernels get rewritten for threads:
+#  - native ISA: Zen 5 has full-width AVX-512; -march=native lets the
+#    compiler vectorize the matmul/dequant loops automatically.
+#  - LTO: cross-TU inlining of the hot dequant/gather helpers.
+# NOTE: this is a LOCAL, single-user machine, so native ISA + LTO are the
+# default here. A portable release binary must be built with
+# -DNX_NATIVE=OFF -DNX_LTO=OFF (or NX_ARCH="x86-64-v2" etc.).
+option(NX_NATIVE "Build for the host CPU (-march=native)" ON)
+option(NX_LTO "Enable interprocedural optimization (LTO)" ON)
+if(NX_NATIVE)
+    add_compile_options(-march=native)
+endif()
+if(NX_LTO)
+    # Must be set BEFORE add_library so the library itself is compiled with
+    # IPO (setting it after the target only affects new targets).
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION TRUE)
+endif()
+
 # Include directories
 include_directories(
     ${CMAKE_SOURCE_DIR}/src
@@ -73,12 +93,16 @@ foreach(test_source ${TEST_SOURCES})
     add_executable(${test_name} ${test_source})
     target_link_libraries(${test_name} PRIVATE neuralix_core)
     target_include_directories(${test_name} PRIVATE ${CMAKE_SOURCE_DIR}/src)
-    if(${test_name} STREQUAL "test_chat_template")
-        # Golden files live in the source tree; pass the absolute path
-        # (ctest runs from the build dir).
-        add_test(NAME ${test_name} COMMAND ${test_name} ${CMAKE_SOURCE_DIR}/tests/golden)
-    else()
-        add_test(NAME ${test_name} COMMAND ${test_name})
+    # bench_forward is a timing harness (prints numbers), not a pass/fail
+    # test — build it but keep it out of ctest so suite runs stay fast.
+    if(NOT ${test_name} STREQUAL "bench_forward")
+        if(${test_name} STREQUAL "test_chat_template")
+            # Golden files live in the source tree; pass the absolute path
+            # (ctest runs from the build dir).
+            add_test(NAME ${test_name} COMMAND ${test_name} ${CMAKE_SOURCE_DIR}/tests/golden)
+        else()
+            add_test(NAME ${test_name} COMMAND ${test_name})
+        endif()
     endif()
     # Real-weight tests dequantize GBs on CPU — they need a longer timeout
     # than the ctest default.
