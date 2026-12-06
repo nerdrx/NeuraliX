@@ -56,6 +56,9 @@ public:
     const float* get_tensor(const std::string& name, size_t& rows, size_t& cols) const override;
 
     // Stats for diagnostics / /metrics.
+    size_t hits() const { return hits_.load(); }
+    size_t misses() const { return misses_.load(); }
+    size_t evictions() const { return evictions_.load(); }
     size_t big_bytes() const { return big_bytes_.load(); }
     size_t small_bytes() const { return small_bytes_.load(); }
     size_t capacity_bytes() const { return big_cap_ + small_cap_; }
