@@ -270,6 +270,62 @@
 
 ---
 
+### M5.8b/M5.9 — Dashboard Layout Containment + CPU Speed Hunt
+
+**Context**: user-reported (1) "card content partially spills, layout is doodoo"
+and (2) "2 hours is RIDICULOUSLY SLOW" for a 3B-active model on a 32-core box.
+
+#### M5.8b — Layout containment ✅ (commit f73a2a1)
+- [x] Root cause measured via CDP (`Emulation` + `getBoundingClientRect`): CSS grid
+      children default to `min-width:auto`, so the request-log table (438 px), the
+      60-char sparkline (512 px), and the 180-char model path (534 px) blew out their
+      317 px cards *and* the page (`scrollWidth` 942 > viewport 780).
+- [x] Fix = containment, not cosmetics: `minmax(320px,1fr)`→`minmax(0,1fr)` +
+      `align-items:start`; `.panel{min-width:0;overflow:hidden}`; `.kv` label fixed /
+      value ellipsized; tables wrapped in `.tablewrap{overflow-x:auto}`; sparkline
+      clipped; `box-sizing:border-box`; single-column below 720 px.
+- [x] Verified: 1920 px → no page scroll, 5 even columns; narrow → spill contained
+      per panel. 24/24 ctest.
+
+#### M5.9 — CPU speed hunt 🟡 (investigation + zero-risk layer landed; kernels next)
+Measured facts (this box: Ryzen 9 9950X3D, 32 threads, 62 GB RAM, zram 120 G):
+- [x] **Executor is SINGLE-THREADED.** Serve pinned 1 core (76–97 % CPU) while 31
+      idle; `graph_executor.cpp` has zero `std::thread`/parallel usage. Biggest lever.
+- [x] **MoE expert gather: 256× cache-line amplification.** 1 KB-strided reads pull a
+      64 B line per 4 B useful byte (working-set analysis; `perf record` unusable —
+      no PMU in this container — so quantified analytically + wall-clock A/B).
+- [x] **Dequant cache thrash → swap.** Expert stacks dequantized to FP32 = ~132 GB
+      across 41 blocks vs ~18.6 GB quantized; the 40 GB cache can't hold them.
+      Measured `VmSwap` 27.7 GB on the serving process; `test_real_forward` reports
+      **899 misses vs 861 hits** (~half of tensors re-dequantized every forward).
+- [x] **O(n²) decode by design.** `forward()` recomputes the ENTIRE prefix every token
+      (no KV/recurrent state until M6). 54-token prefill ≈ 40 min; token-1 ≈ 130 s.
+- [x] **Build flags were bare** (`-O3 -DNDEBUG`). Landed `NX_NATIVE` (`-march=native`;
+      objdump confirms Zen5 AVX-512 — ymm/zmm present, base build is scalar-only) +
+      `NX_LTO` (IPO), ON by default for this local box, portable via `-DNX_*=OFF`
+      (commit 14be178). Added `tests/bench_forward.cpp` timing harness (synthetic A/B
+      + env-gated real-GGUF cold forward; excluded from ctest).
+
+**Ranked speedup plan (gain/effort):**
+- **P0-a — stop caching FP32 expert stacks; dequantize on-the-fly per token.** Only
+  top-8 of 256 experts fire per token, yet ~132 GB is dequantized+cached+evicted+
+  re-dequantized. Expected: kill the 27 GB swap + most of the 899 misses. Low risk.
+- **P0-b — parallelize executor matmul/expert-gather across 32 cores** (thread pool;
+  independent matmuls + per-expert gathers are embarrassingly parallel). Expected:
+  large multiple on compute-bound layers. Medium risk (determinism must hold).
+- **P1-a — fix expert-gather stride** (the 256× amplification): contiguous gather or
+  repack expert planes. Medium risk.
+- **P1-b — KV/recurrent-state cache (M6)** — removes O(n²) prefix recompute; big win
+  on long contexts and multi-turn.
+- **P2 — GPU (M6):** ROCm is *available* (`hipcc`, 2 GPUs, `rocm-smi` works) — the
+  endgame is porting work, not hardware unlock.
+
+**Acceptance for M5.9**: real-GGUF cold-forward benchmark recorded (bench_forward,
+`NEURALIX_TEST_GGUF=...`); each P0/P1 fix lands with a before/after number + 24/24
+ctest green; no regression in output quality (logit sanity vs golden).
+
+---
+
 
 ## Milestone 6: Integration & Tuning
 
