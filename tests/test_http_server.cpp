@@ -221,6 +221,53 @@ static void test_concurrent_connections() {
     std::cout << "PASSED\n";
 }
 
+// M5.7 regression: a slow handler (e.g. a long generation) must NOT block
+// other connections — the event loop hands off to the worker pool.
+static void test_slow_handler_does_not_block_others() {
+    std::cout << "Test: slow handler doesn't block the server... ";
+    Fixture f; // 4 workers by default
+    f.server.route("GET", "/slowgen", [](const HttpRequest&, HttpResponse& res, SseStream&) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        res.set("content-type", "text/plain");
+        res.body = "slow-done";
+        return 200;
+    });
+    f.server.route("GET", "/fast", [](const HttpRequest&, HttpResponse& res, SseStream&) {
+        res.set("content-type", "text/plain");
+        res.body = "fast-ok";
+        return 200;
+    });
+
+    const int c_slow = connect_client(f.port);
+    CHECK(c_slow >= 0);
+    CHECK(send_all(c_slow, "GET /slowgen HTTP/1.1\r\nHost: x\r\n\r\n"));
+
+    // While /slowgen is still running, /fast and /health must answer promptly.
+    const int c_fast = connect_client(f.port);
+    CHECK(c_fast >= 0);
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(send_all(c_fast, "GET /fast HTTP/1.1\r\nHost: x\r\n\r\n"));
+    const std::string r = read_until(c_fast, "fast-ok", 1000);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0).count();
+    CHECK(r.find("200 OK") != std::string::npos);
+    CHECK(r.find("fast-ok") != std::string::npos);
+    CHECK(ms < 1000); // served while the 1.5 s handler was still running
+
+    // The slow one still completes correctly afterwards.
+    const std::string r2 = read_until(c_slow, "slow-done", 5000);
+    CHECK(r2.find("slow-done") != std::string::npos);
+
+    // Keep-alive still works after a handoff cycle.
+    CHECK(send_all(c_fast, "GET /fast HTTP/1.1\r\nHost: x\r\n\r\n"));
+    const std::string r3 = read_until(c_fast, "fast-ok", 2000);
+    CHECK(r3.find("200 OK") != std::string::npos);
+
+    ::close(c_slow);
+    ::close(c_fast);
+    std::cout << "PASSED\n";
+}
+
 int main() {
     std::cout << "=== HTTP Server Integration Tests ===\n";
     test_buffered_get();
@@ -228,6 +275,7 @@ int main() {
     test_keepalive_reuse();
     test_sse_streaming();
     test_concurrent_connections();
+    test_slow_handler_does_not_block_others();
     std::cout << "=== All server integration tests PASSED ===\n";
     return 0;
 }

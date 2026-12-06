@@ -207,13 +207,14 @@
 - [x] Generation loop (`src/server/generator.{hpp,cpp}`, commit 928482a) — wires tokenizer-side token ids → executor forward → sampler → stop conditions (EOS/max, OpenAI semantics) + streaming `on_token` hook (SSE server's future source); full-prefix recompute per step (executor stateless; KV cache is M6); 5 unit tests on tiny synthetic model
 - [ ] EOS/BOS injection at the API layer — stop_tokens plumbing exists; chat-endpoint wiring lands with 5.2
 
-### 5.1 HTTP/SSE Server ✅ (commits cd2d07f, fb24c4c)
-- [x] `epoll`-based event loop — single-thread, level-triggered, self-pipe stop, SIGPIPE-ignored (`src/server/http_server.{hpp,cpp}`)
+### 5.1 HTTP/SSE Server ✅ (commits cd2d07f, fb24c4c, + M5.7 worker pool)
+- [x] `epoll`-based event loop — level-triggered, self-pipe stop, SIGPIPE-ignored (`src/server/http_server.{hpp,cpp}`)
+- [x] **Worker pool (M5.7)** — handlers run on N worker threads (`--workers N`, default 4); the event loop never runs a handler, so a long generation can no longer block `/`, `/status`, or other requests. Handoff protocol: loop pauses the fd (epoll events=0), worker writes the response, wakes the loop (self-pipe byte 2) to re-arm EPOLLIN or close. Worker-side writes use poll(POLLOUT) retry (120 s) — EAGAIN is backpressure, only ERR/HUP/timeout cancels. Model executions stay serialized (RealBackend mutex) until M6 adds per-worker executors + thread-safe caches.
 - [x] HTTP/1.1 parsing — incremental segment-safe parser (`src/server/http.{hpp,cpp}`); strict rejection of obs-fold/chunked-request/bad-version; keep-alive connection reuse
 - [x] SSE streaming — `SseStream` writes chunked `text/event-stream` directly; **no Content-Length on chunked responses** (gotcha fixed)
-- [x] Connection pooling (keep-alive) — verified by 3-request single-connection test
+- [x] Connection pooling (keep-alive) — verified by 3-request single-connection test + post-handoff re-arm test
 - [ ] Optional `io_uring` backend (Linux 5.10+) — deferred; epoll path is proven
-- Tests: 7 protocol unit tests (byte-by-byte + all-split-points feed) + 5 socket-level integration tests
+- Tests: 7 protocol unit tests (byte-by-byte + all-split-points feed) + 6 socket-level integration tests incl. the M5.7 regression (1.5 s handler doesn't block a concurrent connection)
 
 ### 5.2 API Endpoints ✅ core (commits 467a0c5, c1b521b)
 - [x] `POST /v1/chat/completions` — buffered JSON + SSE stream (`stream:true`); chat template → BPE encode → Generator → StreamParser → delta chunks → `[DONE]`; usage counters; strict 400s

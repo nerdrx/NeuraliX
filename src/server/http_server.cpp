@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <csignal>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -17,6 +18,35 @@ namespace neuralix::server {
 namespace {
 constexpr size_t kMaxRequestBytes = 32u * 1024u * 1024u; // 32 MB body cap
 constexpr int kMaxEvents = 64;
+// Worker-side writes: how long to wait for POLLOUT before declaring the
+// client gone. Long (generations can pause between tokens for minutes on
+// cold dequant); a real hangup surfaces via POLLERR/POLLHUP immediately.
+constexpr int kWriteTimeoutMs = 120'000;
+
+// Write everything, retrying EAGAIN via poll(POLLOUT). Returns false only on
+// a real error/hangup/timeout — never on transient backpressure.
+bool write_all_blocking(int fd, const std::string& data) {
+    size_t off = 0;
+    while (off < data.size()) {
+        const ssize_t n = ::write(fd, data.data() + off, data.size() - off);
+        if (n > 0) {
+            off += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            pollfd pfd{fd, POLLOUT, 0};
+            const int pr = ::poll(&pfd, 1, kWriteTimeoutMs);
+            if (pr > 0 && (pfd.revents & (POLLOUT | POLLERR | POLLHUP))) {
+                if (pfd.revents & (POLLERR | POLLHUP)) return false;
+                continue; // writable again
+            }
+            return false; // timeout or poll error: treat as gone
+        }
+        return false; // real error (EPIPE etc.)
+    }
+    return true;
+}
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -24,20 +54,9 @@ constexpr int kMaxEvents = 64;
 // ---------------------------------------------------------------------------
 
 bool SseStream::write_all(const std::string& data) {
-    if (data.empty()) return true;
-    size_t off = 0;
-    while (off < data.size()) {
-        const ssize_t n = ::write(fd_, data.data() + off, data.size() - off);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN) { // blocking fd in practice; treat as gone
-                return false;
-            }
-            return false;
-        }
-        off += static_cast<size_t>(n);
-    }
-    return true;
+    // poll-retry writer: SSE handlers run on worker threads against a
+    // non-blocking fd, so EAGAIN is backpressure, not "client gone".
+    return write_all_blocking(fd_, data);
 }
 
 bool SseStream::start() {
@@ -75,10 +94,14 @@ bool SseStream::finish() {
 struct HttpServer::Connection {
     int fd = -1;
     HttpRequestParser parser;
-    std::string out_buf;          // pending response bytes
-    bool want_write = false;      // EPOLLOUT registered
+    std::string out_buf;          // pending response bytes (400 path only)
+    bool want_write = false;      // EPOLLOUT registered (400 path only)
     bool close_after_write = false;
-    bool streaming = false;       // handler used SseStream (response already sent)
+    // Handoff state: busy while a worker owns the fd; handed_off means the
+    // loop paused it (epoll events=0) and must re-arm EPOLLIN on completion.
+    std::atomic<bool> busy{false};
+    std::atomic<bool> handed_off{false};
+    std::atomic<bool> close_after{false}; // worker asked the loop to close
 };
 
 HttpServer::HttpServer() {
@@ -185,28 +208,22 @@ void HttpServer::on_readable(int fd) {
         }
         if (st == ParseStatus::Ok) {
             HttpRequest req = c.parser.take_request(); // resets for keep-alive
-            const bool client_close =
-                req.header("connection") == "close" ||
-                req.version == "HTTP/1.0";
-            dispatch(c, req);
-            if (c.streaming) {
-                // Handler already wrote the full response to fd.
-                if (client_close) { close_connection(fd); return; }
-                continue; // keep-alive: loop for next request
-            }
-            // Buffered response serialized inside dispatch().
-            c.want_write = true;
-            c.close_after_write = client_close;
+            // Hand off to the worker pool: the event loop NEVER runs
+            // handlers, so a long generation cannot block this or any other
+            // connection. The fd is paused while a worker owns it; on
+            // completion the worker wakes the loop to re-arm EPOLLIN.
+            c.busy.store(true, std::memory_order_release);
+            c.handed_off.store(true, std::memory_order_release);
             epoll_event ev{};
-            ev.events = EPOLLIN;
-            if (!c.out_buf.empty()) ev.events |= EPOLLOUT;
+            ev.events = 0; // paused: worker owns the fd now
             ev.data.fd = fd;
             ::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, fd, &ev);
-            if (c.close_after_write && c.out_buf.empty()) {
-                close_connection(fd);
-                return;
+            {
+                std::lock_guard<std::mutex> lk(job_mtx_);
+                jobs_.push_back(Job{&c, std::move(req)});
             }
-            return; // wait for writability / next read
+            job_cv_.notify_one();
+            return; // response + keep-alive re-arm happen worker-side
         }
         // NeedMore: read again until EAGAIN.
         if (static_cast<size_t>(n) < sizeof(buf)) break;
@@ -236,12 +253,27 @@ void HttpServer::on_writable(int fd) {
     if (c.close_after_write) close_connection(fd);
 }
 
-void HttpServer::dispatch(Connection& c, const HttpRequest& req) {
-    const auto route_it = routes_.find(req.method + " " + req.path);
+// ---------------------------------------------------------------------------
+// Worker pool: handlers run here, never on the event-loop thread.
+// ---------------------------------------------------------------------------
 
+void HttpServer::signal_wakeup() {
+    if (self_pipe_[1] >= 0) {
+        const char b = 2; // 2 = "a connection finished"; 1 = stop
+        [[maybe_unused]] ssize_t w = ::write(self_pipe_[1], &b, 1);
+    }
+}
+
+void HttpServer::run_job(Job& job) {
+    Connection& c = *job.conn;
+    const HttpRequest& req = job.req;
+
+    const bool client_close =
+        req.header("connection") == "close" || req.version == "HTTP/1.0";
+
+    const auto route_it = routes_.find(req.method + " " + req.path);
     HttpResponse res;
     SseStream sse(c.fd);
-    c.streaming = false;
 
     int status = 500;
     if (route_it == routes_.end()) {
@@ -258,18 +290,41 @@ void HttpServer::dispatch(Connection& c, const HttpRequest& req) {
         }
     }
 
-    if (sse.open()) {
-        // Handler streamed the response directly (SSE); res is ignored.
-        c.streaming = true;
-        return;
+    if (!sse.open()) {
+        // Buffered path: serialize + write here (worker owns the fd).
+        if (res.status == 200 && status != 200) res.status = status;
+        const std::string out = serialize_response(res, /*keep_alive=*/!client_close);
+        const bool wrote = write_all_blocking(c.fd, out);
+        if (opts_.verbose) {
+            std::cerr << "[http] " << req.method << " " << req.path
+                      << " -> " << res.status << " (" << out.size()
+                      << " bytes)" << std::endl;
+        }
+        if (!wrote) c.close_after.store(true);
+    } else if (client_close) {
+        c.close_after.store(true);
     }
-    // Buffered path: handler may have set res.status via its return value.
-    if (res.status == 200 && status != 200) res.status = status;
-    c.out_buf = serialize_response(res, /*keep_alive=*/true);
-    if (opts_.verbose) {
-        std::cerr << "[http] " << req.method << " " << req.path
-                  << " -> " << res.status << " (" << c.out_buf.size()
-                  << " bytes)" << std::endl;
+
+    // Return the connection to the event loop: clear busy, then wake it so
+    // it re-arms EPOLLIN (or closes). Order matters: the loop only re-arms
+    // connections whose busy flag is already clear.
+    c.busy.store(false, std::memory_order_release);
+    signal_wakeup();
+}
+
+void HttpServer::worker_main() {
+    for (;;) {
+        Job job{};
+        {
+            std::unique_lock<std::mutex> lk(job_mtx_);
+            job_cv_.wait(lk, [this] {
+                return !jobs_.empty() || workers_stopping_.load();
+            });
+            if (jobs_.empty()) return; // stopping with nothing left
+            job = std::move(jobs_.front());
+            jobs_.pop_front();
+        }
+        run_job(job);
     }
 }
 
@@ -286,9 +341,39 @@ void HttpServer::run() {
         for (int i = 0; i < n; ++i) {
             const int fd = events[i].data.fd;
             if (fd == self_pipe_[0]) {
+                // Protocol: byte 1 = stop, byte 2 = a worker finished a
+                // connection (re-arm it, or close if the worker asked).
                 char drain[64];
-                while (::read(self_pipe_[0], drain, sizeof(drain)) > 0) {}
-                stop_requested_.store(true);
+                bool saw_stop = false, saw_done = false;
+                ssize_t got;
+                while ((got = ::read(self_pipe_[0], drain, sizeof(drain))) > 0) {
+                    for (ssize_t k = 0; k < got; ++k) {
+                        if (drain[static_cast<size_t>(k)] == 1) saw_stop = true;
+                        else if (drain[static_cast<size_t>(k)] == 2) saw_done = true;
+                    }
+                }
+                if (saw_done) {
+                    // Collect first: close_connection() erases from conns_.
+                    std::vector<int> to_close;
+                    for (auto& [cfd, cu] : conns_) {
+                        Connection& c = *cu;
+                        if (!c.handed_off.load(std::memory_order_acquire)) continue;
+                        if (c.busy.load(std::memory_order_acquire)) continue;
+                        c.handed_off.store(false, std::memory_order_release);
+                        if (c.close_after.load(std::memory_order_relaxed)) {
+                            to_close.push_back(cfd);
+                            continue;
+                        }
+                        epoll_event ev{};
+                        ev.events = EPOLLIN; // level-triggered: pending
+                        ev.data.fd = cfd;    // keep-alive data fires at once
+                        ::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, cfd, &ev);
+                    }
+                    for (int cfd : to_close) close_connection(cfd);
+                }
+                if (saw_stop) {
+                    stop_requested_.store(true);
+                }
                 continue;
             }
             if (fd == listen_fd_) {
@@ -304,6 +389,16 @@ void HttpServer::run() {
                     ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
                 }
                 continue;
+            }
+            // A worker may own this fd (paused via events=0). epoll still
+            // reports ERR/HUP regardless of the mask, so guard: the worker's
+            // write will fail with EPIPE and set close_after instead.
+            {
+                auto it = conns_.find(fd);
+                if (it != conns_.end() &&
+                    it->second->busy.load(std::memory_order_acquire)) {
+                    continue;
+                }
             }
             if (events[i].events & (EPOLLERR | EPOLLHUP)) {
                 close_connection(fd);
@@ -321,6 +416,12 @@ void HttpServer::run() {
 bool HttpServer::start() {
     if (listen_fd_ < 0 || epoll_fd_ < 0) return false;
     stop_requested_.store(false);
+    workers_stopping_.store(false);
+    const int nw = opts_.workers > 0 ? opts_.workers : 1;
+    worker_threads_.reserve(static_cast<size_t>(nw));
+    for (int i = 0; i < nw; ++i) {
+        worker_threads_.emplace_back([this] { worker_main(); });
+    }
     thread_ = std::thread([this] { run(); });
     return true;
 }
@@ -331,6 +432,17 @@ void HttpServer::stop() {
         [[maybe_unused]] ssize_t w = ::write(self_pipe_[1], &b, 1);
     }
     if (thread_.joinable()) thread_.join();
+    // Stop workers after the loop (no new jobs can arrive once it exits).
+    // In-flight handlers run to completion — same shutdown semantics as the
+    // old inline-dispatch server (stop() blocked on the running handler).
+    workers_stopping_.store(true);
+    job_cv_.notify_all();
+    for (auto& t : worker_threads_) {
+        if (t.joinable()) t.join();
+    }
+    worker_threads_.clear();
+    std::lock_guard<std::mutex> lk(job_mtx_);
+    jobs_.clear();
 }
 
 } // namespace neuralix::server

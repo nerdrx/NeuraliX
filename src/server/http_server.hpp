@@ -3,8 +3,11 @@
 #include "server/http.hpp"
 
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -48,18 +51,28 @@ struct ServerOptions {
     int port = 8080;
     int backlog = 64;
     int max_connections = 128;
+    // Handler worker threads. The event loop never runs handlers, so slow
+    // requests (e.g. a 30-minute generation) cannot block the dashboard or
+    // other connections. Model execution itself is serialized downstream
+    // (RealBackend mutex) until M6 adds per-worker executors.
+    int workers = 4;
     bool verbose = false; // log requests to stderr
 };
 
-// Minimal epoll-based HTTP/1.1 server (single thread, level-triggered).
+// Epoll-based HTTP/1.1 server with a handler worker pool.
 //
-// Threading model: the server owns its event loop. start() spawns a thread
-// running run(); stop() wakes the loop (self-pipe) and joins. Handlers run
-// on the server thread — long generations block other connections, which is
-// fine for the M5 CPU reference (the M6 GPU path adds a worker pool).
+// Threading model: one event-loop thread owns accept/read/epoll; N worker
+// threads own handler execution + response writes. A fully parsed request
+// is handed to the queue; its fd is paused (epoll events = 0) while a worker
+// owns it. On completion the worker wakes the loop (self-pipe byte 2), which
+// re-arms EPOLLIN for keep-alive. stop() wakes the loop (byte 1), joins it,
+// then drains/stops the workers.
 //
-// Connection lifecycle: read -> parse (incremental) -> dispatch -> write
-// response (buffered) or stream (SSE) -> keep-alive or close.
+// Handler writes use poll(POLLOUT) retry (30 s) instead of treating EAGAIN
+// as "client gone" — only a real hangup/error/timeout cancels.
+//
+// Connection lifecycle: read -> parse (incremental) -> hand off -> worker
+// writes response (buffered) or streams (SSE) -> loop re-arms -> keep-alive.
 class HttpServer {
 public:
     HttpServer();
@@ -83,10 +96,17 @@ public:
 
 private:
     struct Connection;
+    struct Job {
+        Connection* conn; // owned by conns_ (stable address; never closed while busy)
+        HttpRequest req;
+    };
     void on_readable(int fd);
     void on_writable(int fd);
     void close_connection(int fd);
-    void dispatch(Connection& c, const HttpRequest& req);
+    void run_job(Job& job);       // worker side: handler + response write
+    void worker_main();           // worker thread entry
+    void signal_wakeup();         // byte -> self-pipe (loop re-arms conns)
+
     int epoll_fd_ = -1;
     int listen_fd_ = -1;
     int self_pipe_[2] = {-1, -1};
@@ -97,6 +117,13 @@ private:
     std::unordered_map<std::string, HttpHandler> routes_; // "METHOD path"
     ServerOptions opts_;
     std::thread thread_;
+
+    // Handler queue (loop produces, workers consume).
+    std::mutex job_mtx_;
+    std::condition_variable job_cv_;
+    std::deque<Job> jobs_;
+    std::vector<std::thread> worker_threads_;
+    std::atomic<bool> workers_stopping_{false};
 };
 
 } // namespace neuralix::server

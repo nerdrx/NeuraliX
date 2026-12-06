@@ -30,6 +30,7 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -107,6 +108,12 @@ public:
                   const server::GenerationConfig& cfg,
                   const std::function<void(int32_t)>& on_token,
                   server::GenerationResult* out) override {
+        // M5.7: the worker pool serves many connections concurrently, but
+        // GraphExecutor keeps mutable scratch and the dequant caches are not
+        // thread-safe — model executions are SERIALIZED here until M6 gives
+        // us per-worker executors + a synchronized cache. I/O, dashboard
+        // polls, and non-generation endpoints stay fully parallel.
+        std::lock_guard<std::mutex> gen_lock(gen_mtx_);
         // M5.6: fill live request state, then generate with a progress hook
         // that publishes decode progress and observes client-cancel.
         server::RequestState& rq = status_->req;
@@ -193,6 +200,7 @@ public:
 private:
     server::ServerStatus* status_;                            // dashboard core
     std::atomic<uint64_t> cancel_token_seq_{0};              // M5.6 cancel tokens
+    std::mutex gen_mtx_;                                     // M5.7 serialize model runs
     std::shared_ptr<const runtime::WeightProvider> weights_; // keeps mmap alive
     std::shared_ptr<const runtime::WeightProvider> cache_;   // executor's provider
     runtime::ModelPlan plan_;
@@ -222,6 +230,8 @@ int main(int argc, char** argv) {
             ++i; // accepted, currently unused (binds INADDR_ANY)
         } else if (!strcmp(argv[i], "--cache-gb") && i + 1 < argc) {
             cache_bytes = static_cast<size_t>(std::atof(argv[++i])) * (1ull << 30);
+        } else if (!strcmp(argv[i], "--workers") && i + 1 < argc) {
+            opts.workers = std::atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--verbose")) {
             opts.verbose = true;
         } else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
