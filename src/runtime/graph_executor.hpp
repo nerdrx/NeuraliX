@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "runtime/model_plan.hpp"
+#include "runtime/thread_pool.hpp"
 
 namespace neuralix::runtime {
 
@@ -101,6 +102,18 @@ public:
     // Retrieve a tensor as FP32, row-major [rows, cols].
     // The pointer is owned by the provider; the executor does not delete it.
     virtual const float* get_tensor(const std::string& name, size_t& rows, size_t& cols) const = 0;
+
+    // M6.5: PREFETCH hook — dequantize/fill `name` into the provider cache
+    // WITHOUT returning a pointer (fire-and-forget warmup). Providers with
+    // a parallel dequant path override this to spread the work across the
+    // runtime pool; the default just calls get_tensor (correct, serial).
+    // The executor uses it to warm a whole block's weights in parallel
+    // BEFORE the token loop — serial big-tensor dequant was ~20 s/token of
+    // prefill (measured: 1075 s for a 54-token prompt).
+    virtual void prefetch_tensor(const std::string& name) const {
+        size_t r = 0, c = 0;
+        (void)get_tensor(name, r, c);
+    }
 
     // M5.9 P0-a: retrieve ONE expert plane of a stacked [d0, d1, d2] tensor
     // (e.g. ffn_gate_exps [n_embd, expert_ffn, n_experts]) as contiguous
@@ -502,6 +515,52 @@ private:
     mutable std::vector<float> attn_scratch_;       // attention qkv, state, etc.
     mutable std::vector<float> scratch_hc_;         // hc_mix scratch (hc_dim + low_rank + hc)
     mutable GemvBackend* backend_ = nullptr;        // M6.2: null = CPU only
+
+    // M6.5: block warmup — prefetch a block's matrix weights in PARALLEL
+    // (dequant across the pool) before the token loop. Serial big-tensor
+    // dequant measured ~20 s/token of prefill; this turns the per-block
+    // first-touch stall into one parallel burst. Best-effort: a provider
+    // without a parallel path falls back to the serial default.
+    void warm_block(int il) const {
+        const std::string p = "blk." + std::to_string(il);
+        const BlockPlan* b = plan_.block(il);
+        std::vector<std::string> names;
+        names.push_back(p + ".hc_attn_norm.weight");
+        names.push_back(p + ".hc_attn_down_inject.weight");
+        names.push_back(p + ".hc_attn_up.weight");
+        names.push_back(p + ".hc_ffn_norm.weight");
+        names.push_back(p + ".hc_ffn_down_inject.weight");
+        names.push_back(p + ".hc_ffn_up.weight");
+        names.push_back(p + ".ffn_gate_inp.weight");
+        names.push_back(p + ".ffn_gate_shexp.weight");
+        names.push_back(p + ".ffn_up_shexp.weight");
+        names.push_back(p + ".ffn_down_shexp.weight");
+        if (b && b->kind == LayerKind::Recurrent) {
+            names.push_back(p + ".attn_qkv_gate.weight");
+            names.push_back(p + ".ssm_conv1d.weight");
+            names.push_back(p + ".ssm_beta_alpha.weight");
+            names.push_back(p + ".ssm_out.weight");
+        } else {
+            names.push_back(p + ".attn_q.weight");
+            names.push_back(p + ".attn_k.weight");
+            names.push_back(p + ".attn_v.weight");
+            names.push_back(p + ".attn_q_norm.weight");
+            names.push_back(p + ".attn_k_norm.weight");
+            names.push_back(p + ".indexer.q_proj.weight");
+            names.push_back(p + ".indexer.k_proj.weight");
+            names.push_back(p + ".indexer.q_norm.weight");
+            names.push_back(p + ".indexer.k_norm.weight");
+            names.push_back(p + ".attn_output.weight");
+        }
+        // Parallel fan-out across the pool: each tensor dequantizes on its
+        // own chunk (the provider's parallel block-range path spreads each
+        // tensor across cores; several tensors run concurrently).
+        pool().parallel_for(0, (uint64_t)names.size(), 1, [&](uint64_t i, uint64_t /*e*/) {
+            try {
+                weights_->prefetch_tensor(names[i]);
+            } catch (...) { /* best-effort warmup; get_tensor re-throws if real */ }
+        });
+    }
 
     // Per-block helpers.
     bool run_hc_mix(const float* res, const std::string& prefix,

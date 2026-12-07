@@ -706,7 +706,10 @@ bool GraphExecutor::forward(const int32_t* tokens, int n_tokens, float* logits_o
     p.rms_eps = plan_.rms_eps;
     hc_init(emb_scratch_.data(), res_scratch_.data(), n_tokens, p);
 
-    // Per-block forward.
+    // Per-block forward. M6.5: warm block il+1's weights in parallel while
+    // block il computes — the pool is idle during GEMVs, and the first-touch
+    // serial dequant stall (measured ~20 s/token) disappears behind compute.
+    warm_block(0);
     for (int il = 0; il < plan_.n_layers; ++il) {
         const BlockPlan* b = plan_.block(il);
         if (!b) {
@@ -768,6 +771,10 @@ bool GraphExecutor::forward(const int32_t* tokens, int n_tokens, float* logits_o
                             inject_scratch_.data(), n_tokens)) {
             return false;
         }
+        // M6.5: warm the NEXT block's weights now — this call is synchronous
+        // (parallel_for joins), so block il+1 finds its matrices cached when
+        // its turn comes. First-call cost only; steady state is all hits.
+        if (il + 1 < plan_.n_layers) warm_block(il + 1);
     }
 
     // Final mixer + logits.

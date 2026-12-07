@@ -6,7 +6,6 @@
 #include <vector>
 
 #include "kernels/quant/dequant_cpu.hpp"
-#include "runtime/thread_pool.hpp"
 
 namespace neuralix::runtime {
 
@@ -140,6 +139,96 @@ const float* QuantDequantCache::get_tensor(const std::string& name, size_t& rows
     return cit->second.data.data();
 }
 
+
+// ---- M6.5: parallel prefetch ----------------------------------------------
+// Dequantize `name` on the runtime pool WITHOUT holding mu_ during the
+// decode (the parallel block-range path is the whole point). The cache
+// insert + LRU update happen under mu_ at the end, so a concurrent
+// get_tensor either sees the finished entry (hit) or dequantizes it itself
+// (miss) — no torn state. inflight_ + cv let wait_prefetch() join all
+// outstanding jobs before the executor proceeds.
+void QuantDequantCache::prefetch_tensor(const std::string& name) const {
+    const gguf::TensorInfo* info = file_.find_tensor(name);
+    if (!info) {
+        throw std::runtime_error("quant_cache: prefetch unknown tensor " + name);
+    }
+    // Fast path: already cached (under the lock, cheap).
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (cache_.count(name)) return;
+    }
+    size_t rows = 0, cols = 0;
+    tensor_shape(*info, rows, cols);
+    const auto span = file_.get_tensor_data(*info);
+    if (span.size_bytes() < info->size_bytes) {
+        throw std::runtime_error("quant_cache: prefetch span too small for " + name);
+    }
+    const int type_id = static_cast<int>(info->type);
+    const size_t n = info->num_elements();
+
+    inflight_.fetch_add(1, std::memory_order_acq_rel);
+    // DEQUANT INLINE, SERIAL block loop — no nested parallel_for. The pool
+    // is single-slot (parallel_for blocks until every worker acks), so a
+    // task that submits another job deadlocks: warm_block fans out ~14
+    // tensors, each task would submit an inner job, and the workers are all
+    // busy waiting -> starvation. Parallelism comes from the OUTER fan-out
+    // (14 tensors concurrently across cores); this loop just fills one.
+    std::vector<float> buf(n);
+    const kernels::QuantLayout lay = kernels::quant_layout(type_id);
+    bool ok = false;
+    if (lay.block_bytes != 0 && n % lay.block_weights == 0) {
+        const uint64_t blocks = n / lay.block_weights;
+        for (uint64_t b = 0; b < blocks; ++b) {
+            const uint8_t* s = span.data() + b * lay.block_bytes;
+            float* d = buf.data() + b * lay.block_weights;
+            switch (type_id) {
+                case 1:  kernels::dequant_f16(s, d, lay.block_weights); break;
+                case 8:  kernels::dequant_q8_0(s, d, lay.block_weights); break;
+                case 12: kernels::dequant_q4_k(s, d, lay.block_weights); break;
+                case 13: kernels::dequant_q5_k(s, d, lay.block_weights); break;
+                case 14: kernels::dequant_q6_k(s, d, lay.block_weights); break;
+                case 20: kernels::dequant_iq4_nl(s, d, lay.block_weights); break;
+                case 23: kernels::dequant_iq4_xs(s, d, lay.block_weights); break;
+                case 30: kernels::dequant_bf16(s, d, lay.block_weights); break;
+                default: ok = false; break;
+            }
+            ok = true;
+        }
+    }
+    if (!ok) ok = kernels::dequant_row(type_id, span.data(), buf.data(), n);
+    if (!ok) {
+        inflight_.fetch_sub(1, std::memory_order_acq_rel);
+        throw std::runtime_error("quant_cache: prefetch dequant failed for " + name);
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!cache_.count(name)) { // another thread may have filled it meanwhile
+            Entry e;
+            e.rows = rows;
+            e.cols = cols;
+            e.big = n >= kBigElem;
+            e.data = std::move(buf);
+            const size_t bytes = e.data.size() * sizeof(float);
+            lru_.push_back(name);
+            cache_.emplace(name, std::move(e));
+            if (n >= kBigElem) {
+                big_bytes_ += bytes;
+                evict_big_if_needed();
+            } else {
+                small_bytes_ += bytes;
+                evict_small_if_needed();
+            }
+        }
+    }
+    if (inflight_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        cv_prefetch_.notify_all();
+    }
+}
+
+void QuantDequantCache::wait_prefetch() const {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_prefetch_.wait(lk, [this] { return inflight_.load() == 0; });
+}
 
 // ---- M5.9 P0-a: single expert plane (delegates to the SHARED cache) -------
 // One implementation across providers (ExpertPlaneCache) — bench path

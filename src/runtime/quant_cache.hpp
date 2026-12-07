@@ -22,6 +22,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <string>
 #include <mutex>
@@ -61,6 +62,18 @@ public:
                       size_t small_cap = kSmallCapBytes);
 
     const float* get_tensor(const std::string& name, size_t& rows, size_t& cols) const override;
+
+    // M6.5: parallel prefetch — dequantize `name` into the cache on the
+    // runtime pool (parallel block-range path). The executor warms a whole
+    // block's weights this way BEFORE the token loop: serial big-tensor
+    // dequant measured ~20 s/token of prefill. Async: returns immediately;
+    // the cache mutex makes concurrent get_tensor/prefetch safe, and a
+    // later get_tensor on the same name either waits (in-flight) or hits.
+    void prefetch_tensor(const std::string& name) const override;
+
+    // Wait for all in-flight prefetch_tensor jobs (called at the end of a
+    // block warmup so the executor can proceed deterministically).
+    void wait_prefetch() const;
 
     // M5.9 P0-a: dequantize ONE expert plane [d0, d1, d2] -> contiguous
     // [d0*d1] FP32 straight from the mmap via the SHARED ExpertPlaneCache
@@ -114,6 +127,14 @@ private:
 
     void evict_big_if_needed() const;
     void evict_small_if_needed() const;
+
+    // M6.5: prefetch bookkeeping. mu_ guards cache_/lru_ AND the in-flight
+    // prefetch set (get_tensor takes mu_ on every call — the cache was
+    // effectively single-threaded before; prefetch keeps it that way while
+    // the DEQUANT work itself runs parallel on the pool).
+    mutable std::mutex mu_;
+    mutable std::condition_variable cv_prefetch_;
+    mutable std::atomic<uint32_t> inflight_{0};
 
     const gguf::GGUFFile& file_;
     mutable std::unordered_map<std::string, Entry> cache_;
