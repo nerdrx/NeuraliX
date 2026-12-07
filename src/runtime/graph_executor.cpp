@@ -197,7 +197,8 @@ bool GraphExecutor::run_hc_combine(float* res, const float* block_out, const flo
     return true;
 }
 
-bool GraphExecutor::run_recurrent_block(int il, const float* mixed, float* out, int n_tokens) const {
+bool GraphExecutor::run_recurrent_block(int il, const float* mixed, float* out, int n_tokens,
+                                        std::vector<float>* conv_rows_cap) const {
     // Recurrent block: DeltaNet (qwen4exp.cpp build_layer_attn_linear, lines 1098-1228).
     // mixed: [n_tokens, n_embd], out: [n_tokens, n_embd].
     // Pipeline: attn_qkv_gate -> conv1d -> silu -> l2norm(q,k) -> delta_net -> norm_gated -> ssm_out.
@@ -220,6 +221,18 @@ bool GraphExecutor::run_recurrent_block(int il, const float* mixed, float* out, 
                       conv_ch + plan_.ssm_inner);
     }
 
+    // M6.5 fused prefill: capture the conv window rows (raw qkv, pre-conv,
+    // last conv_k-1 tokens) for DecodeCache — identical bits to the old
+    // re-derivation pass (same parallel_gemv, same copy).
+    if (conv_rows_cap) {
+        const int stride = conv_ch + plan_.ssm_inner; // == qkvz_stride (declared below)
+        const int keep = std::min(n_tokens, conv_k - 1);
+        conv_rows_cap->assign((size_t)keep * conv_ch, 0.0f);
+        for (int t = n_tokens - keep; t < n_tokens; ++t) {
+            std::memcpy(conv_rows_cap->data() + (size_t)(t - (n_tokens - keep)) * conv_ch,
+                        qkvz.data() + (size_t)t * stride, conv_ch * sizeof(float));
+        }
+    }
     // z is the last ssm_inner dims of EACH token's qkvz row.
     const int qkvz_stride = conv_ch + plan_.ssm_inner;
     const float* z = qkvz.data() + conv_ch; // token t's z at z[t*qkvz_stride + ...]
@@ -337,7 +350,9 @@ bool GraphExecutor::run_recurrent_block(int il, const float* mixed, float* out, 
     return true;
 }
 
-bool GraphExecutor::run_sparse_attention_block(int il, const float* mixed, float* out, int n_tokens) const {
+bool GraphExecutor::run_sparse_attention_block(int il, const float* mixed, float* out, int n_tokens,
+                                               std::vector<float>* k_cap,
+                                               std::vector<float>* v_cap) const {
     // Sparse attention block — faithful CPU transcription of qwen4exp.cpp
     // build_layer_attn (lines 1021-1100) + build_qsa_sel + build_attn_qsa,
     // composed from the M3.4 kernel library (fsa_cpu, rope_cpu):
@@ -435,6 +450,11 @@ bool GraphExecutor::run_sparse_attention_block(int il, const float* mixed, float
                                // sections {11,11,10,0}, freq_base 1e7
     kernels::rope_apply_prefill(rope, q.data(), n_tokens, n_head_q, head_dim, 0);
     kernels::rope_apply_prefill(rope, k.data(), n_tokens, n_head_kv, head_dim, 0);
+    // M6.5 fused prefill: capture the cache rows — ROTATED keys (post
+    // rms_norm + IMROPE) and raw values, [n_tokens, n_head_kv*head_dim].
+    // Identical bits to the old re-derivation pass (same projections/norm/rope).
+    if (k_cap) *k_cap = k;
+    if (v_cap) *v_cap = v;
 
     // ---- lightning indexer ----
     // index_q_proj: [n_embd, idx_dim*n_idx_head]; index_k_proj: [n_embd, idx_dim].
@@ -866,16 +886,29 @@ bool GraphExecutor::forward(const int32_t* tokens, int n_tokens, float* logits_o
             }
         }
 
-        // Sublayer: recurrent or sparse attention.
+        // Sublayer: recurrent or sparse attention. M6.5: when a DecodeCache
+        // capture is active (prefill), the block runners hand back the cache
+        // rows they already computed — no second pass needed.
         if (b->kind == LayerKind::Recurrent) {
             ProfTimer tt_sub("sublayer_recurrent");
-            if (!run_recurrent_block(il, mixed_scratch_.data(), sublayer_out_.data(), n_tokens)) {
+            std::vector<float>* conv_cap =
+                (cache_cap_ && cap_conv_rows_) ? &(*cap_conv_rows_)[(size_t)il] : nullptr;
+            if (!run_recurrent_block(il, mixed_scratch_.data(), sublayer_out_.data(), n_tokens,
+                                     conv_cap)) {
                 return false;
             }
         } else {
             ProfTimer tt_sub("sublayer_sparse");
-            if (!run_sparse_attention_block(il, mixed_scratch_.data(), sublayer_out_.data(), n_tokens)) {
+            std::vector<float> kc, vc;
+            std::vector<float>* k_cap = (cache_cap_ && cap_k_pool_) ? &kc : nullptr;
+            std::vector<float>* v_cap = (cache_cap_ && cap_v_pool_) ? &vc : nullptr;
+            if (!run_sparse_attention_block(il, mixed_scratch_.data(), sublayer_out_.data(),
+                                            n_tokens, k_cap, v_cap)) {
                 return false;
+            }
+            if (k_cap && !kc.empty()) {
+                (*cap_k_pool_)[(size_t)il] = std::move(kc);
+                (*cap_v_pool_)[(size_t)il] = std::move(vc);
             }
         }
 
@@ -1218,121 +1251,40 @@ bool GraphExecutor::run_recurrent_block_cached(int il, const float* mixed, float
 
 bool GraphExecutor::prefill(const int32_t* tokens, int n_tokens,
                             float* logits_last_out, DecodeCache& cache) const {
-    // Build the cache by running the STATELESS forward on the prompt (which
-    // is the reference), then extracting the per-layer cache state. This is
-    // O(n^2) once per prompt but guarantees the cache matches the reference
-    // exactly; decode_cached() is then O(1) per token.
+    // M6.5 FUSED: forward() now captures the DecodeCache rows (conv windows
+    // for R-blocks, rotated keys + raw values for F-blocks) DURING its single
+    // pass, so there is no second re-derivation pass (was ~165 s of the
+    // 54-token cold prefill — a full duplicate of every block's projections).
+    // The captured bits are identical to the old pass: same parallel_gemv /
+    // projections / rms_norm / rope calls, same copy semantics.
     if (!tokens || n_tokens <= 0) return false;
     std::vector<float> logits((size_t)n_tokens * plan_.vocab);
-    if (!forward(tokens, n_tokens, logits.data())) return false;
-    if (logits_last_out) {
-        std::memcpy(logits_last_out, logits.data() + (size_t)(n_tokens - 1) * plan_.vocab,
-                    plan_.vocab * sizeof(float));
-    }
 
-    // Re-derive cache state from the prompt by re-running each block's
-    // projections over the prompt (cheap relative to the full forward, and
-    // keeps this method independent of forward()'s internals).
     cache = DecodeCache{};
     cache.n_cached = n_tokens;
     cache.active = true;
-    // Indexed by LAYER index (il) so decode_cached can look up directly;
-    // entries for non-applicable layer kinds stay empty.
     cache.conv_rows.assign(plan_.n_layers, {});
     cache.k_pool.assign(plan_.n_layers, {});
     cache.v_pool.assign(plan_.n_layers, {});
 
-    const int row_w = plan_.head_dim * plan_.n_head_kv;
-    const int n_embd = plan_.n_embd;
-    const int s_v = plan_.ssm_state;
-    const int h_v = plan_.ssm_inner / plan_.ssm_state;
-    const int h_k = plan_.ssm_k_heads;
-    const int conv_ch = 2 * h_k * s_v + h_v * s_v;
-    const int conv_k = plan_.ssm_conv_kernel;
-
-    // We need the hc-mixed input per block for the whole prompt. Reuse the
-    // stateless machinery: run hc_mix per block over the full prompt.
-    // (forward() already did this; recomputing here is O(n) per block but
-    // only once per prefill.)
-    std::vector<float> emb((size_t)n_tokens * plan_.n_embd);
-    if (!embed(tokens, n_tokens, emb.data())) return false;
-    std::vector<float> res((size_t)n_tokens * plan_.hc * plan_.n_embd);
-    HCParams p;
-    p.n_embd = plan_.n_embd; p.hc = plan_.hc; p.low_rank = plan_.low_rank; p.rms_eps = plan_.rms_eps;
-    hc_init(emb.data(), res.data(), n_tokens, p);
-
-    std::vector<float> mixed((size_t)n_tokens * plan_.n_embd);
-    std::vector<float> inject((size_t)n_tokens * plan_.hc);
-    std::vector<float> sub_out((size_t)n_tokens * plan_.n_embd);
-
-    for (int il = 0; il < plan_.n_layers; ++il) {
-        const BlockPlan* b = plan_.block(il);
-        const std::string prefix = "blk." + std::to_string(il);
-        if (!run_hc_mix(res.data(), prefix + ".hc_attn", mixed.data(), inject.data(), n_tokens)) return false;
-
-        if (b->kind == LayerKind::Recurrent) {
-            // Recompute the raw qkv rows for the whole prompt, keep the last conv_k-1.
-            size_t w_qkvz_r, w_qkvz_c;
-            const float* w_qkvz = fetch_matrix(*weights_, prefix + ".attn_qkv_gate.weight", w_qkvz_r, w_qkvz_c);
-            std::vector<float> qkvz((size_t)n_tokens * (conv_ch + plan_.ssm_inner));
-            for (int t = 0; t < n_tokens; ++t) {
-                parallel_gemv(mixed.data() + (size_t)t * n_embd, w_qkvz, n_embd,
-                              conv_ch + plan_.ssm_inner,
-                              qkvz.data() + (size_t)t * (conv_ch + plan_.ssm_inner),
-                              conv_ch + plan_.ssm_inner);
-            }
-            std::vector<float> rows;
-            const int keep = std::min(n_tokens, conv_k - 1);
-            for (int t = n_tokens - keep; t < n_tokens; ++t) {
-                rows.insert(rows.end(), qkvz.data() + (size_t)t * (conv_ch + plan_.ssm_inner),
-                            qkvz.data() + (size_t)t * (conv_ch + plan_.ssm_inner) + conv_ch);
-            }
-            cache.conv_rows[(size_t)il] = std::move(rows);
-            // Advance the residual so the NEXT block sees the right input.
-            if (!run_recurrent_block(il, mixed.data(), sub_out.data(), n_tokens)) return false;
-            if (!run_hc_combine(res.data(), sub_out.data(), inject.data(), n_tokens)) return false;
-        } else {
-            // Recompute k/v for the whole prompt; store ROTATED keys + raw values.
-            kernels::RoPEConfig rope;
-            const int n_head_kv = plan_.n_head_kv, head_dim = plan_.head_dim;
-            size_t w_k_r, w_k_c;
-            const float* w_k = fetch_matrix(*weights_, prefix + ".attn_k.weight", w_k_r, w_k_c);
-            size_t w_v_r, w_v_c;
-            const float* w_v = fetch_matrix(*weights_, prefix + ".attn_v.weight", w_v_r, w_v_c);
-            std::vector<float> k((size_t)n_tokens * row_w);
-            std::vector<float> v((size_t)n_tokens * row_w);
-            for (int t = 0; t < n_tokens; ++t) {
-                for (int o = 0; o < row_w; ++o) {
-                    float acc_k = 0.0f, acc_v = 0.0f;
-                    for (int i = 0; i < n_embd; ++i) {
-                        acc_k += mixed[(size_t)t * n_embd + i] * w_k[(size_t)i * row_w + o];
-                        acc_v += mixed[(size_t)t * n_embd + i] * w_v[(size_t)i * row_w + o];
-                    }
-                    k[(size_t)t * row_w + o] = acc_k;
-                    v[(size_t)t * row_w + o] = acc_v;
-                }
-            }
-            // k RMSNorm (per head) then IMROPE at absolute positions 0..n-1.
-            size_t w_kn_r, w_kn_c;
-            const float* w_k_norm = fetch_matrix(*weights_, prefix + ".attn_k_norm.weight", w_kn_r, w_kn_c);
-            for (int t = 0; t < n_tokens; ++t) {
-                for (int h = 0; h < n_head_kv; ++h) {
-                    kernels::rms_norm(k.data() + (size_t)t * row_w + h * head_dim,
-                                      w_k_norm, plan_.rms_eps, head_dim);
-                }
-            }
-            kernels::rope_apply_prefill(rope, k.data(), n_tokens, n_head_kv, head_dim, 0);
-            cache.k_pool[(size_t)il] = std::move(k);
-            cache.v_pool[(size_t)il] = std::move(v);
-            // Advance the residual.
-            if (!run_sparse_attention_block(il, mixed.data(), sub_out.data(), n_tokens)) return false;
-            if (!run_hc_combine(res.data(), sub_out.data(), inject.data(), n_tokens)) return false;
+    cache_cap_ = &cache;
+    cap_conv_rows_ = &cache.conv_rows;
+    cap_k_pool_ = &cache.k_pool;
+    cap_v_pool_ = &cache.v_pool;
+    struct Guard {
+        const GraphExecutor* g;
+        ~Guard() {
+            g->cache_cap_ = nullptr;
+            g->cap_conv_rows_ = nullptr;
+            g->cap_k_pool_ = nullptr;
+            g->cap_v_pool_ = nullptr;
         }
+    } guard{this};
 
-        // FFN half (advances the residual for the next block).
-        if (!run_hc_mix(res.data(), prefix + ".hc_ffn", mixed.data(), inject.data(), n_tokens)) return false;
-        if (!run_moe_ffn(il, mixed.data(), sub_out.data(), n_tokens)) return false;
-        if (!run_hc_combine(res.data(), sub_out.data(), inject.data(), n_tokens)) return false;
+    if (!forward(tokens, n_tokens, logits.data())) return false;
+    if (logits_last_out) {
+        std::memcpy(logits_last_out, logits.data() + (size_t)(n_tokens - 1) * plan_.vocab,
+                    plan_.vocab * sizeof(float));
     }
     return true;
 }

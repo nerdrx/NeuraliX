@@ -512,6 +512,13 @@ private:
     mutable std::vector<float> inject_scratch_;     // [n_tokens, hc] hc inject weights
     mutable std::vector<float> sublayer_out_;       // [n_tokens, n_embd] attention/FFN output
     mutable std::vector<float> ffn_scratch_;        // MoE intermediates
+    // M6.5 fused prefill: when non-null, the per-block captures below are
+    // filled by forward() so prefill() needs NO second pass. Set by prefill()
+    // around forward(), cleared immediately after (RAII guard in prefill).
+    mutable DecodeCache* cache_cap_ = nullptr;
+    mutable std::vector<std::vector<float>>* cap_conv_rows_ = nullptr;
+    mutable std::vector<std::vector<float>>* cap_k_pool_ = nullptr;
+    mutable std::vector<std::vector<float>>* cap_v_pool_ = nullptr;
     mutable std::vector<float> attn_scratch_;       // attention qkv, state, etc.
     mutable std::vector<float> scratch_hc_;         // hc_mix scratch (hc_dim + low_rank + hc)
     mutable GemvBackend* backend_ = nullptr;        // M6.2: null = CPU only
@@ -567,8 +574,11 @@ private:
                     float* mixed, float* inject, int n_tokens) const;
     bool run_hc_combine(float* res, const float* block_out, const float* inject,
                         int n_tokens) const;
-    bool run_recurrent_block(int il, const float* mixed, float* out, int n_tokens) const;
-    bool run_sparse_attention_block(int il, const float* mixed, float* out, int n_tokens) const;
+    bool run_recurrent_block(int il, const float* mixed, float* out, int n_tokens,
+                             std::vector<float>* conv_rows_cap = nullptr) const;
+    bool run_sparse_attention_block(int il, const float* mixed, float* out, int n_tokens,
+                                    std::vector<float>* k_cap = nullptr,
+                                    std::vector<float>* v_cap = nullptr) const;
     // M6.4 cache-aware single-token block variants (decode path only).
     bool run_recurrent_block_cached(int il, const float* mixed, float* out,
                                     std::vector<float>& conv_rows,
