@@ -387,13 +387,14 @@ bool GraphExecutor::run_sparse_attention_block(int il, const float* mixed, float
     const float* w_q = fetch_matrix(*weights_, prefix + ".attn_q.weight", w_q_r, w_q_c);
     std::vector<float> q_gate((size_t)n_tokens * 2 * head_dim * n_head_q);
     for (int t = 0; t < n_tokens; ++t) {
-        for (int o = 0; o < 2 * head_dim * n_head_q; ++o) {
-            float acc = 0.0f;
-            for (int i = 0; i < n_embd; ++i) {
-                acc += mixed[t * n_embd + i] * w_q[(size_t)i * (2 * head_dim * n_head_q) + o];
-            }
-            q_gate[(size_t)t * (2 * head_dim * n_head_q) + o] = acc;
-        }
+        // M6.5: parallel_gemv (row-major, contiguous, threaded) instead of
+        // the scalar o-outer/i-inner triple loop — same per-o accumulation
+        // order (i ascending), FMA-level rounding only; this projection was
+        // the 6.3 s/call sparse-block hotspot (single-threaded, strided).
+        parallel_gemv(mixed + (size_t)t * n_embd, w_q, n_embd,
+                      2 * head_dim * n_head_q,
+                      q_gate.data() + (size_t)t * (2 * head_dim * n_head_q),
+                      2 * head_dim * n_head_q);
     }
 
     // De-interleave per-head [q(d) | gate(d)] blocks into planar q / gate.
@@ -418,15 +419,12 @@ bool GraphExecutor::run_sparse_attention_block(int il, const float* mixed, float
     std::vector<float> k((size_t)n_tokens * n_head_kv * head_dim);
     std::vector<float> v((size_t)n_tokens * n_head_kv * head_dim);
     for (int t = 0; t < n_tokens; ++t) {
-        for (int o = 0; o < head_dim * n_head_kv; ++o) {
-            float acc_k = 0.0f, acc_v = 0.0f;
-            for (int i = 0; i < n_embd; ++i) {
-                acc_k += mixed[t * n_embd + i] * w_k[(size_t)i * (head_dim * n_head_kv) + o];
-                acc_v += mixed[t * n_embd + i] * w_v[(size_t)i * (head_dim * n_head_kv) + o];
-            }
-            k[(size_t)t * (head_dim * n_head_kv) + o] = acc_k;
-            v[(size_t)t * (head_dim * n_head_kv) + o] = acc_v;
-        }
+        // M6.5: split the fused k/v scalar loop into two parallel_gemv calls
+        // (each output is an independent i-ascending dot product — same math).
+        parallel_gemv(mixed + (size_t)t * n_embd, w_k, n_embd, head_dim * n_head_kv,
+                      k.data() + (size_t)t * (head_dim * n_head_kv), head_dim * n_head_kv);
+        parallel_gemv(mixed + (size_t)t * n_embd, w_v, n_embd, head_dim * n_head_kv,
+                      v.data() + (size_t)t * (head_dim * n_head_kv), head_dim * n_head_kv);
     }
 
     // ---- q/k RMSNorm (per head, shared weight [head_dim]) ----
@@ -740,27 +738,19 @@ bool GraphExecutor::run_moe_ffn(int il, const float* mixed, float* out, int n_to
         const float* w_shexp_gate = weights_->get_tensor_1d(prefix + ".ffn_gate_inp_shexp.weight");
 
         for (int t = 0; t < n_tokens; ++t) {
+            // M6.5: shared-expert matvecs via parallel_gemv (same i-ascending
+            // per-output order as the old scalar loops; FMA-level rounding).
             std::vector<float> gate_out(expert_ffn), up_out(expert_ffn);
-            for (int f = 0; f < expert_ffn; ++f) {
-                float acc_g = 0.0f, acc_u = 0.0f;
-                for (int i = 0; i < n_embd; ++i) {
-                    acc_g += mixed[t * n_embd + i] * w_gate[(size_t)i * expert_ffn + f];
-                    acc_u += mixed[t * n_embd + i] * w_up[(size_t)i * expert_ffn + f];
-                }
-                gate_out[f] = acc_g;
-                up_out[f] = acc_u;
-            }
+            parallel_gemv(mixed + (size_t)t * n_embd, w_gate, n_embd, expert_ffn,
+                          gate_out.data(), expert_ffn);
+            parallel_gemv(mixed + (size_t)t * n_embd, w_up, n_embd, expert_ffn,
+                          up_out.data(), expert_ffn);
             kernels::silu(gate_out.data(), gate_out.data(), expert_ffn);
             for (int f = 0; f < expert_ffn; ++f) gate_out[f] *= up_out[f];
 
             std::vector<float> shared_out(n_embd);
-            for (int o = 0; o < n_embd; ++o) {
-                float acc = 0.0f;
-                for (int f = 0; f < expert_ffn; ++f) {
-                    acc += gate_out[f] * w_down[(size_t)f * n_embd + o];
-                }
-                shared_out[o] = acc;
-            }
+            parallel_gemv(gate_out.data(), w_down, expert_ffn, n_embd,
+                          shared_out.data(), n_embd);
 
             // Gate: sigmoid(mixed * w_shexp_gate)
             float shexp_gate_logit = 0.0f;
@@ -1032,11 +1022,9 @@ bool GraphExecutor::run_sparse_attention_block_cached(
     size_t w_q_r, w_q_c;
     const float* w_q = fetch_matrix(*weights_, prefix + ".attn_q.weight", w_q_r, w_q_c);
     std::vector<float> q_gate(2 * head_dim * n_head_q);
-    for (int o = 0; o < 2 * head_dim * n_head_q; ++o) {
-        float acc = 0.0f;
-        for (int i = 0; i < n_embd; ++i) acc += mixed[i] * w_q[(size_t)i * (2 * head_dim * n_head_q) + o];
-        q_gate[o] = acc;
-    }
+    // M6.5: parallel_gemv (same i-ascending per-output order; FMA rounding).
+    parallel_gemv(mixed, w_q, n_embd, 2 * head_dim * n_head_q,
+                  q_gate.data(), 2 * head_dim * n_head_q);
     std::vector<float> q(n_head_q * head_dim);
     std::vector<float> gate(n_head_q * head_dim);
     const int per_head = 2 * head_dim;
@@ -1051,15 +1039,8 @@ bool GraphExecutor::run_sparse_attention_block_cached(
     size_t w_v_r, w_v_c;
     const float* w_v = fetch_matrix(*weights_, prefix + ".attn_v.weight", w_v_r, w_v_c);
     std::vector<float> k_new(row_w), v_new(row_w);
-    for (int o = 0; o < row_w; ++o) {
-        float acc_k = 0.0f, acc_v = 0.0f;
-        for (int i = 0; i < n_embd; ++i) {
-            acc_k += mixed[i] * w_k[(size_t)i * row_w + o];
-            acc_v += mixed[i] * w_v[(size_t)i * row_w + o];
-        }
-        k_new[o] = acc_k;
-        v_new[o] = acc_v;
-    }
+    parallel_gemv(mixed, w_k, n_embd, row_w, k_new.data(), row_w);
+    parallel_gemv(mixed, w_v, n_embd, row_w, v_new.data(), row_w);
 
     // q/k RMSNorm (per head, shared weight [head_dim]) — same as stateless.
     size_t w_qn_r, w_qn_c;
