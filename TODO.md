@@ -340,6 +340,31 @@ every P0/P1 fix must beat; target order: P0-a first (kill misses+swap), then P0-
 **Deliverable**: Working Qwen4-35B-A3B inference  
 **ETA**: 2-3 sessions (requires GPU unlock)
 
+### 6.0 CPU Prefill Speed Hunt (M6.5) — 🟡 in progress (2026-12-07)
+Goal: cut the 33 GB real-model cold request from ~878 s toward 20 s on CPU
+(GPU = M6.6). Method: env-gated per-stage timers (`NEURALIX_PROF=1`) inside
+`GraphExecutor::forward` — data, not speculation.
+- [x] Quantized-weight GEMV kernels (`quant_gemv.{hpp,cpp}`, commit 9ec1108) —
+      Q8_0/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS/BF16 straight from GGUF blocks,
+      bit-exact vs dequant-then-GEMV (15 checks). NOT yet wired into executor.
+- [x] Row-major GEMV rewrite (ba3c4a8): o-outer/i-inner strided loops ->
+      contiguous i-outer. Contract change: FMA contraction => ULP divergence
+      vs scalar references; offload-backend tests now 1e-3 rel tolerance.
+- [x] Union-batched MoE plane fetch (66927cc): route all tokens -> expert
+      union -> ONE grouped fetch per (block,tensor) per pass. Kills the
+      plane-cache thrash (2.3 GB working set vs 2 GB cap): fetch 150 s -> 30 s.
+- [x] Skip wasted final decode_cached pass (fe0dd18): 62 s per request.
+- [x] FUSE prefill cache derivation into forward() (4f3714b): the second
+      full re-derivation pass (~165 s) is gone; block runners capture conv
+      rows / rotated keys / raw values during the single pass.
+- [x] parallel_gemv for sparse-block + shared-expert projections (36e513e):
+      the 6.3 s/call sublayer_sparse scalar triple loops.
+- [ ] Wire quant_gemv into the executor's MoE path (skip FP32 materialization).
+- [ ] Profile what remains in the 121 s prefill (next: per-fetch timers inside
+      the plane cache; hc_mix at ~30 s/call aggregate is the next target).
+- Measured: 878 s -> 403 s -> 178 s -> **121 s** cold prefill (54 tokens),
+  all live-verified on the real model; 27/27 ctest green at every step.
+
 ### 6.1 End-to-End Integration
 - [ ] Wire all components together
 - [ ] Load real Qwen4-35B-A3B GGUF weights
@@ -401,8 +426,8 @@ every P0/P1 fix must beat; target order: P0-a first (kill misses+swap), then P0-
 ## Progress Tracker
 
 **Current Milestone**: M6 (Integration & Tuning)  
-**Status**: M1-M5 complete ✅ (first real completion in flight, CPU-slow); M6 GPU MoE path verified live 🟡  
-**Last Updated**: 2026-12-06
+**Status**: M1-M5 complete ✅; first real completion LANDED (121 s cold prefill after M6.5 speed hunt, was 878 s) 🟢  
+**Last Updated**: 2026-12-07
 
 | Milestone | Status | Tests Passing | Notes |
 |-----------|--------|---------------|-------|
@@ -411,7 +436,7 @@ every P0/P1 fix must beat; target order: P0-a first (kill misses+swap), then P0-
 | M3: Core Kernels | 🟡 CPU refs complete | 10/10 suites | Dequant bit-exact vs llama.cpp (9/9); MoE router + norms + DeltaNet + IMROPE RoPE + FSA/lightning-indexer verified (transcribed from llama.cpp ops.cpp/qwen4exp.cpp); HIP GPU ports pending (M6 gate) |
 | M4: Runtime | 🟡 4.1 CPU verified | 14/14 suites | model_plan + hc_cpu + graph executor + REAL-weight 41-block forward verified; FSA-in-executor + 4.2-4.5 at M6 gate |
 | M5: Serving | ✅ Layer complete + dashboard | 24/24 suites | 5.0-5.5 complete; 5.6 dashboard + M5.8 renderer fix & verbose request log (llama-swap style); first real completion in flight (CPU stateless)
-| M6: Integration | 🟡 In Progress | 25/25 suites | 6.0 readiness + 6.1 hip_gemv (44x logits GEMV) + 6.2/6.2b GemvBackend + 6.3 fused native-quant MoE (lane decoders bit-exact; live-verified: moe_calls=324 failures=0); KV-cache + attention offload + 6.4 benchmarks remain |
+| M6: Integration | 🟡 In Progress | 27/27 suites | 6.0-6.3 complete (hip_gemv 44x, GemvBackend, fused native-quant MoE) + 6.4 KV-cache decode + **6.5 CPU speed hunt: 878 s -> 121 s cold prefill** (row-major GEMV, union-batched MoE fetch, fused prefill cache, parallel sparse projections; quant_gemv kernels ready, executor wiring pending) |
 
 ---
 
