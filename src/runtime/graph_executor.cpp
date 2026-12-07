@@ -15,6 +15,7 @@
 #include <mutex>
 #include <numeric>
 #include <random>
+#include <unordered_map>
 #include <cstdlib>
 #include <iostream>
 #include <sstream>
@@ -550,7 +551,26 @@ bool GraphExecutor::run_moe_ffn(int il, const float* mixed, float* out, int n_to
 
     // Router: ffn_gate_inp [n_embd, n_experts] -> softmax -> top-k.
     size_t w_router_r, w_router_c; const float* w_router = fetch_matrix(*weights_, prefix + ".ffn_gate_inp.weight", w_router_r, w_router_c);
+    // ---- M6.5: UNION-BATCHED MoE (was per-token fetch -> plane thrash) ----
+    // Profiled cold prefill: moe_fetch_* ate ~150 s of ~400 s because each
+    // (block, token) fetch re-scanned 142 MB quant stacks — ~195 distinct
+    // experts/block x 3 tensors = 2.3 GB working set vs the 2 GB plane cap
+    // => near-100% eviction. Now: route ALL tokens first, build the expert
+    // UNION, then ONE grouped fetch per (block, tensor) per pass, consumed
+    // immediately (pointer-lifetime rule: fetch->consume->fetch). Per-tensor
+    // passes keep the live set ~780 MB < cap => zero thrash. Math is
+    // bitwise-identical: same planes (same decode kernel), same per-(t,s)
+    // GEMV order, per-token down-accumulation order s=0..7 preserved.
+    struct Route {
+        std::vector<int> sel_e; // uint32_t -> int (MoeFfnInput.sel_experts is const int*)
+        std::vector<float> sel_w;
+    };
+    std::vector<Route> routes(n_tokens);
+    std::vector<char> cpu_token(n_tokens, 1); // 1 = needs CPU expert path
     std::vector<float> expert_scores(n_experts);
+    std::vector<char> in_union(n_experts, 0);
+
+    // Pass 0: router matvec + softmax + top-k for EVERY token (unchanged math).
     for (int t = 0; t < n_tokens; ++t) {
         for (int e = 0; e < n_experts; ++e) {
             float acc = 0.0f;
@@ -559,37 +579,29 @@ bool GraphExecutor::run_moe_ffn(int il, const float* mixed, float* out, int n_to
             }
             expert_scores[e] = acc;
         }
-
-        // softmax + top-k.
         std::vector<float> probs(n_experts);
         kernels::router_softmax(expert_scores.data(), probs.data(), n_experts);
-
         std::vector<uint32_t> sel_idx(expert_used);
         std::vector<float> sel_w(expert_used);
         std::vector<float> sel_p(expert_used);
         kernels::router_top_k(probs.data(), n_experts, expert_used,
                               sel_idx.data(), sel_w.data(), sel_p.data());
+        routes[t].sel_e.assign(sel_idx.begin(), sel_idx.end());
+        routes[t].sel_w = std::move(sel_w);
+        for (uint32_t e : routes[t].sel_e) in_union[e] = 1;
+    }
+    std::vector<int> union_e;
+    union_e.reserve(n_experts);
+    for (int e = 0; e < n_experts; ++e) {
+        if (in_union[e]) union_e.push_back(e);
+    }
 
-        // Expert GEMMs (simplified: for each selected expert, run gate/up -> silu -> down).
-        // M5.9 P0-a: planes fetched from the bounded plane cache (never full
-        // 1 GB FP32 stacks). P0-a4: per-tensor GROUPED fetch — one call
-        // decodes all 8 routed experts' planes in a single parallel scan.
-        // POINTER LIFETIME (why fetch->consume->fetch, NOT fetch-all-3):
-        // plane-cache misses evict LRU entries, invalidating earlier
-        // pointers. Each grouped call's pointers are therefore fully
-        // consumed before the next call's fetch (holding p_gate/p_up/p_down
-        // simultaneously segfaulted the real-model bench — dangling plane
-        // pointers after eviction). Within one call the returned set is
-        // harvested after all inserts, and fresh inserts are MRU (survive
-        // that call's own eviction at the 2 GB cap).
-        std::vector<int> sel_e(sel_idx.begin(), sel_idx.end());
-
-        // M6.3: backend hook — when a quant-aware backend is attached and the
-        // provider exposes the raw interleaved-quant spans, run the fused
-        // native-quant MoE for THIS token (works for prefill and decode; the
-        // hook is per-token inside the loop). false -> CPU expert-plane path
-        // below, unchanged.
-        if (backend_) {
+    // Backend fused path (M6.3): per-token, native interleaved quant, no
+    // planes — semantics unchanged (success => skip CPU path for that token;
+    // failure => re-zero the row the partial down-accumulate may have touched).
+    if (backend_ && !union_e.empty()) {
+        for (int t = 0; t < n_tokens; ++t) {
+            if (routes[t].sel_e.empty()) continue;
             auto g_raw = weights_->get_tensor_raw(prefix + ".ffn_gate_exps.weight");
             auto u_raw = weights_->get_tensor_raw(prefix + ".ffn_up_exps.weight");
             auto d_raw = weights_->get_tensor_raw(prefix + ".ffn_down_exps.weight");
@@ -602,56 +614,101 @@ bool GraphExecutor::run_moe_ffn(int il, const float* mixed, float* out, int n_to
                 in.gate_q = g_raw.data();
                 in.up_q = u_raw.data();
                 in.down_q = d_raw.data();
-                in.sel_experts = sel_e.data();
-                in.sel_w = sel_w.data();
+                in.sel_experts = routes[t].sel_e.data();
+                in.sel_w = routes[t].sel_w.data();
                 in.n_embd = n_embd;
                 in.ffn = expert_ffn;
                 in.K = expert_used;
                 in.out = out + (size_t)t * n_embd;
-                if (backend_->moe_ffn(in)) continue; // token done, skip CPU stages
+                if (backend_->moe_ffn(in)) {
+                    cpu_token[t] = 0; // token done, skip CPU stages
+                    continue;
+                }
                 // Backend failed: it may have partially written `out` — the
                 // CPU down-stage ACCUMULATES, so re-zero this token's row.
                 std::fill(out + (size_t)t * n_embd,
                           out + (size_t)t * n_embd + n_embd, 0.0f);
             }
         }
+    }
 
-        // Stage 1: gate planes for ALL experts, consumed immediately.
+    // CPU expert path: three union-batched passes (gate / up+silu / down).
+    int n_cpu = 0;
+    for (int t = 0; t < n_tokens; ++t) n_cpu += cpu_token[t] ? 1 : 0;
+    if (n_cpu > 0 && !union_e.empty()) {
+        // expert -> plane slot within the grouped fetch result
+        std::unordered_map<int, int> pos;
+        pos.reserve(union_e.size() * 2);
+        for (size_t i = 0; i < union_e.size(); ++i) pos[union_e[i]] = (int)i;
+
+        // Activations: one flat buffer, gate_act evolves in-place into act
+        // (silu(gate)*up), exactly like the old per-token g_act.
+        const size_t act_elems = (size_t)n_cpu * expert_used * expert_ffn;
+        std::vector<float> act_buf(act_elems, 0.0f);
+
+        // Pass A: gate planes — ONE grouped fetch for the whole block.
         std::vector<const float*> p_gate;
         {
             ProfTimer tt_fetch("moe_fetch_gate");
-            p_gate = weights_->get_expert_planes(prefix + ".ffn_gate_exps.weight", sel_e);
+            p_gate = weights_->get_expert_planes(prefix + ".ffn_gate_exps.weight", union_e);
         }
-        std::vector<std::vector<float>> g_act(expert_used, std::vector<float>(expert_ffn));
-        for (int s = 0; s < expert_used; ++s) {
-            parallel_gemv(mixed + (size_t)t * n_embd, p_gate[s], n_embd,
-                          expert_ffn, g_act[s].data(), expert_ffn);
+        {
+            int ci = 0;
+            for (int t = 0; t < n_tokens; ++t) {
+                if (!cpu_token[t]) continue;
+                for (int s = 0; s < expert_used; ++s) {
+                    parallel_gemv(mixed + (size_t)t * n_embd,
+                                  p_gate[pos[routes[t].sel_e[s]]], n_embd, expert_ffn,
+                                  act_buf.data() + (size_t)(ci * expert_used + s) * expert_ffn,
+                                  expert_ffn);
+                }
+                ++ci;
+            }
         }
 
-        // Stage 2: up planes, fused with silu(gate)*up into g_act.
+        // Pass B: up planes (evicts pass A's planes — fully consumed by now),
+        // fused silu(gate)*up into act_buf.
         std::vector<const float*> p_up;
         {
             ProfTimer tt_fetch("moe_fetch_up");
-            p_up = weights_->get_expert_planes(prefix + ".ffn_up_exps.weight", sel_e);
+            p_up = weights_->get_expert_planes(prefix + ".ffn_up_exps.weight", union_e);
         }
-        std::vector<float> up_out(expert_ffn);
-        for (int s = 0; s < expert_used; ++s) {
-            parallel_gemv(mixed + (size_t)t * n_embd, p_up[s], n_embd,
-                          expert_ffn, up_out.data(), expert_ffn);
-            kernels::silu(g_act[s].data(), g_act[s].data(), expert_ffn);
-            for (int f = 0; f < expert_ffn; ++f) g_act[s][f] *= up_out[f];
+        {
+            std::vector<float> up_out(expert_ffn);
+            int ci = 0;
+            for (int t = 0; t < n_tokens; ++t) {
+                if (!cpu_token[t]) continue;
+                for (int s = 0; s < expert_used; ++s) {
+                    float* g = act_buf.data() + (size_t)(ci * expert_used + s) * expert_ffn;
+                    parallel_gemv(mixed + (size_t)t * n_embd,
+                                  p_up[pos[routes[t].sel_e[s]]], n_embd, expert_ffn,
+                                  up_out.data(), expert_ffn);
+                    kernels::silu(g, g, expert_ffn);
+                    for (int f = 0; f < expert_ffn; ++f) g[f] *= up_out[f];
+                }
+                ++ci;
+            }
         }
 
-        // Stage 3: down planes, accumulate into the pre-zeroed out
-        // (sequential experts, disjoint o slices per gemv -> deterministic).
+        // Pass C: down planes, accumulate into the pre-zeroed out
+        // (per-token expert order s=0..7 preserved => bitwise identical).
         std::vector<const float*> p_down;
         {
             ProfTimer tt_fetch("moe_fetch_down");
-            p_down = weights_->get_expert_planes(prefix + ".ffn_down_exps.weight", sel_e);
+            p_down = weights_->get_expert_planes(prefix + ".ffn_down_exps.weight", union_e);
         }
-        for (int s = 0; s < expert_used; ++s) {
-            parallel_gemv(g_act[s].data(), p_down[s], expert_ffn, n_embd,
-                          out + (size_t)t * n_embd, n_embd, sel_w[s], /*accumulate=*/true);
+        {
+            int ci = 0;
+            for (int t = 0; t < n_tokens; ++t) {
+                if (!cpu_token[t]) continue;
+                for (int s = 0; s < expert_used; ++s) {
+                    parallel_gemv(act_buf.data() + (size_t)(ci * expert_used + s) * expert_ffn,
+                                  p_down[pos[routes[t].sel_e[s]]], expert_ffn, n_embd,
+                                  out + (size_t)t * n_embd, n_embd,
+                                  routes[t].sel_w[s], /*accumulate=*/true);
+                }
+                ++ci;
+            }
         }
     }
 
