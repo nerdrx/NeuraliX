@@ -1,4 +1,5 @@
 #include "kernels/quant/dequant_cpu.hpp"
+#include "runtime/thread_pool.hpp"
 #include <cstring>
 #include <cmath>
 
@@ -280,6 +281,42 @@ bool dequant_row(int type_id, const uint8_t* src, float* dst, size_t n_weights) 
         case 30: return dequant_bf16(src, dst, n_weights);
         default: return false;
     }
+}
+
+// M6.5: parallel block-range dequant. Blocks are independent and write
+// disjoint 256-float slices, so any static split is bitwise-identical to
+// the sequential loop (same per-block decoder). f32 is a single memcpy —
+// parallelizing it would only add chunk overhead, so it stays sequential.
+bool dequant_row_parallel(int type_id, const uint8_t* src, float* dst,
+                          size_t n_weights) {
+    if (type_id == 0) return dequant_f32(src, dst, n_weights);
+    const QuantLayout lay = quant_layout(type_id);
+    if (lay.block_bytes == 0 || n_weights == 0 || n_weights % lay.block_weights != 0) {
+        return false;
+    }
+    const uint64_t blocks = n_weights / lay.block_weights;
+    // Chunk = blocks/(pool*4) rounded up to 256 blocks (amortizes the
+    // per-chunk pool handshake); static split => deterministic contents.
+    const uint32_t T = runtime::pool().size();
+    uint64_t chunk = (blocks + T * 4 - 1) / (T * 4);
+    chunk = ((chunk + 255) / 256) * 256;
+    if (chunk == 0) chunk = 256;
+    runtime::pool().parallel_for(0, blocks, chunk, [&](uint64_t b, uint64_t /*e*/) {
+        const uint8_t* s = src + b * lay.block_bytes;
+        float* d = dst + b * lay.block_weights;
+        switch (type_id) {
+            case 1:  dequant_f16(s, d, lay.block_weights); break;
+            case 8:  dequant_q8_0(s, d, lay.block_weights); break;
+            case 12: dequant_q4_k(s, d, lay.block_weights); break;
+            case 13: dequant_q5_k(s, d, lay.block_weights); break;
+            case 14: dequant_q6_k(s, d, lay.block_weights); break;
+            case 20: dequant_iq4_nl(s, d, lay.block_weights); break;
+            case 23: dequant_iq4_xs(s, d, lay.block_weights); break;
+            case 30: dequant_bf16(s, d, lay.block_weights); break;
+            default: break;
+        }
+    });
+    return true;
 }
 
 // M5.9 P0-a: strided single-expert-plane dequant. Each quant block covers

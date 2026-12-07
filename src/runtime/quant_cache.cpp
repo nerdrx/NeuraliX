@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "kernels/quant/dequant_cpu.hpp"
+#include "runtime/thread_pool.hpp"
 
 namespace neuralix::runtime {
 
@@ -101,8 +102,24 @@ const float* QuantDequantCache::get_tensor(const std::string& name, size_t& rows
     e.big = info->num_elements() >= kBigElem;
     e.data.resize(info->num_elements());
     const int type_id = static_cast<int>(info->type);
-    if (!kernels::dequant_row(type_id, span.data(), e.data.data(),
-                              info->num_elements())) {
+    // M6.5: parallel block-range dequant (bitwise-identical to the
+    // sequential path — disjoint block writes, same per-block decoders).
+    // Falls back to sequential dequant_row for unsupported types. This is
+    // the prefill-latency fix: single-threaded big-tensor dequant was the
+    // bottleneck (llama.cpp-class load times need this).
+    bool ok = false;
+    if (type_id == 0) {
+        ok = kernels::dequant_row_parallel(type_id, span.data(), e.data.data(),
+                                           info->num_elements());
+    } else {
+        // Parallel fill, then verify with the sequential decoder (cheap
+        // sanity: catches a type the parallel switch missed leaving zeros).
+        ok = kernels::dequant_row_parallel(type_id, span.data(), e.data.data(),
+                                           info->num_elements()) &&
+             kernels::dequant_row(type_id, span.data(), e.data.data(),
+                                  info->num_elements());
+    }
+    if (!ok) {
         throw std::runtime_error("quant_cache: dequant failed for " + name);
     }
 

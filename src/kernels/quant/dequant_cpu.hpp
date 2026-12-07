@@ -48,6 +48,16 @@ struct QuantLayout { size_t block_bytes; size_t block_weights; };
 // Dispatch by GGUF type id (ggml::GGUFType underlying value).
 bool dequant_row(int type_id, const uint8_t* src, float* dst, size_t n_weights);
 
+// M6.5: PARALLEL block-range dequant for the full-tensor path. Quant blocks
+// are independent (each block decodes to its own 256 floats), so disjoint
+// block ranges may run concurrently on the runtime pool — contents are
+// bitwise identical to dequant_row for ANY split (same per-block decoder,
+// disjoint writes). Same type support as dequant_row; n_weights must be a
+// multiple of the type's block size. Returns false for unsupported types
+// (caller falls back to the sequential dequant_row).
+bool dequant_row_parallel(int type_id, const uint8_t* src, float* dst,
+                          size_t n_weights);
+
 // ---- M5.9 P0-a: single-block + expert-plane dequant -----------------------
 // Single-block decoders: the full-tensor dequantizers are thin loops over
 // these, so the expert-plane path shares the EXACT same block code —

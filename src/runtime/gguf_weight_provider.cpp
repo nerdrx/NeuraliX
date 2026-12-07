@@ -1,5 +1,6 @@
 #include "runtime/gguf_weight_provider.hpp"
 #include "kernels/quant/dequant_cpu.hpp"
+#include "runtime/thread_pool.hpp"
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -81,7 +82,16 @@ std::vector<float> GGUFWeightProvider::dequantize(const gguf::TensorInfo& info) 
 
     std::vector<float> out(n);
     const int type_id = static_cast<int>(info.type);
-    if (!kernels::dequant_row(type_id, span.data(), out.data(), n)) {
+    // M6.5: parallel block-range dequant (bitwise-identical to sequential —
+    // disjoint block writes). Falls back for unsupported types.
+    bool ok = false;
+    if (type_id == 0) {
+        ok = kernels::dequant_row_parallel(type_id, span.data(), out.data(), n);
+    } else {
+        ok = kernels::dequant_row_parallel(type_id, span.data(), out.data(), n) &&
+             kernels::dequant_row(type_id, span.data(), out.data(), n);
+    }
+    if (!ok) {
         throw std::runtime_error("dequantize: dequant_row failed for " + info.name +
                                  " (type=" + gguf::type_to_string(info.type) + ")");
     }
