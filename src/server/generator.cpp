@@ -88,9 +88,11 @@ bool Generator::generate(const std::vector<int32_t>& prompt,
             }
         }
 
-        // Advance the cache for the NEXT step (skipped when stopping —
-        // matches the old loop, which only forwarded when continuing).
-        if (!stopped) {
+        // Advance the cache for the NEXT step — but ONLY when another step
+        // will actually run. The old unconditional call burned a full
+        // model pass (~62 s on the real model) after the LAST generated
+        // token, purely wasted.
+        if (!stopped && step + 1 < cfg.max_new_tokens) {
             if (!exec_.decode_cached(tok, cache, logits.data())) {
                 return false;
             }
