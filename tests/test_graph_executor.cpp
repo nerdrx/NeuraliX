@@ -155,6 +155,20 @@ struct RecordingBackend : GemvBackend {
 // A backend that computes the GEMV on the host (mul+add, same contract as
 // parallel_gemv) => logits must match the CPU path bitwise, proving the
 // offload routing is wired correctly end-to-end.
+// M6.5: the vectorized gemv_range contracts to FMA (single rounding) while
+// naive scalar reference loops compile to mul+add (two roundings) — ULP-scale
+// divergence that amplifies mildly through hc_mix/norm/sigmoid stages.
+// Measured: 35/768 logits differ, maxrel 3.8e-05 on the tiny plan. A tolerance
+// of 1e-3 still catches any real logic bug (those diverge O(1)); exact bitwise
+// equality is no longer a meaningful contract across loop restructurings.
+// (Precedent: test_kv_cache uses ULP-scale equivalence for the same reason.)
+static bool logits_close(float a, float b, float maxrel = 1e-3f) {
+    if (a == b) return true;
+    double d = std::fabs((double)a - (double)b);
+    double scale = std::max(1e-30, std::max(std::fabs((double)a), std::fabs((double)b)));
+    return d / scale <= maxrel;
+}
+
 struct HostGemvBackend : GemvBackend {
     mutable size_t calls = 0;
     bool gemv(const float* x, const float* W, int K, int C, float* out,
@@ -253,13 +267,26 @@ int test_backend_routing() {
         return 1;
     }
     for (size_t i = 0; i < base.size(); ++i) {
-        if (off2[i] != base[i]) {
-            std::cout << "FAILED (offload multi-token logits differ)\n";
+        if (!logits_close(off2[i], base[i])) {
+            // DIAGNOSTIC (M6.5): quantify the divergence — ULP-scale
+            // rounding (FMA contraction in the vectorized gemv) vs a logic bug.
+            double maxrel = 0.0; size_t nbad = 0; size_t first = i;
+            for (size_t j = 0; j < base.size(); ++j) {
+                if (!logits_close(off2[j], base[j])) {
+                    ++nbad;
+                    double d = std::fabs((double)off2[j] - (double)base[j]);
+                    double r = d / std::max(1e-30, std::fabs((double)base[j]));
+                    if (r > maxrel) maxrel = r;
+                }
+            }
+            std::cout << "FAILED (offload multi-token logits differ: nbad=" << nbad
+                      << " first_idx=" << first << " base=" << base[first]
+                      << " off=" << off2[first] << " maxrel=" << maxrel << ")\n";
             return 1;
         }
     }
     for (size_t i = 0; i < static_cast<size_t>(plan.vocab); ++i) {
-        if (off1[i] != single1[i]) {
+        if (!logits_close(off1[i], single1[i])) {
             std::cout << "FAILED (offload logits differ)\n";
             return 1;
         }

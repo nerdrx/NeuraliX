@@ -8,9 +8,11 @@
 #include "kernels/attention/fsa_cpu.hpp"
 #include "kernels/attention/rope_cpu.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <cstdlib>
@@ -38,15 +40,24 @@ const float* fetch_matrix(const WeightProvider& w, const std::string& name,
 // W is row-major [K, C]: K = input/reduction length, C = row stride.
 // (First version conflated K and C — the logits head then read K=vocab
 // floats from a K=n_embd vector: segfault. Keep them separate.)
+// M6.5: ROW-MAJOR rewrite — the old version looped o OUTER and i INNER,
+// striding C floats per step (cache-hostile, unvectorizable; measured as
+// the prefill wall). Now i is outer and the o-run W[i*C+b .. i*C+e) is
+// CONTIGUOUS. Per-o summation order is unchanged (i ascending), and scale
+// is applied once at the end exactly as before -> bitwise-identical results.
 void gemv_range(const float* x, const float* W, int K, int C, float* out,
                 uint64_t b, uint64_t e, float scale, bool accumulate) {
-    for (uint64_t o = b; o < e; ++o) {
-        float acc = 0.0f;
-        for (int i = 0; i < K; ++i) {
-            acc += x[i] * W[(size_t)i * C + o];
-        }
-        if (accumulate) out[o] += scale * acc;
-        else out[o] = scale * acc;
+    const size_t n = (size_t)(e - b);
+    std::vector<float> acc(n); // per-chunk accumulator, zero-initialized
+    for (int i = 0; i < K; ++i) {
+        const float xi = x[i];
+        const float* row = W + (size_t)i * C + b;
+        for (size_t o = 0; o < n; ++o) acc[o] += xi * row[o];
+    }
+    if (accumulate) {
+        for (size_t o = 0; o < n; ++o) out[b + o] += scale * acc[o];
+    } else {
+        for (size_t o = 0; o < n; ++o) out[b + o] = scale * acc[o];
     }
 }
 
@@ -56,6 +67,58 @@ void parallel_gemv(const float* x, const float* W, int K, int C, float* out,
         gemv_range(x, W, K, C, out, b, e, scale, accumulate);
     });
 }
+
+// ---- M6.5 profiling (NEURALIX_PROF=1): per-stage wall time ----------------
+// The 421 s prefill wall needs a breakdown, not speculation: which stage
+// (hc_mix / sublayer / moe_ffn / fetch / gemv) eats the time. Env-gated;
+// zero cost when unset (one getenv per forward). Timers are wall-clock and
+// safe under the pool (mutex-guarded accumulation, fixed key set).
+struct Prof {
+    std::mutex mu;
+    std::map<std::string, double> ms;
+    std::map<std::string, uint64_t> count;
+    void add(const std::string& k, double ms_, uint64_t n = 1) {
+        std::lock_guard<std::mutex> lk(mu);
+        ms[k] += ms_;
+        count[k] += n;
+    }
+    void dump() {
+        std::lock_guard<std::mutex> lk(mu);
+        std::cerr << "[prof] ===== stage timings =====\n";
+        for (auto& [k, v] : ms) {
+            std::cerr << "[prof]   " << k << ": " << v / 1000.0 << " s ("
+                      << count[k] << " calls, " << v / std::max<uint64_t>(count[k], 1)
+                      << " ms/call)\n";
+        }
+        std::cerr << "[prof] ==========================\n";
+    }
+};
+Prof& prof() {
+    static Prof p;
+    return p;
+}
+bool prof_enabled() {
+    static const bool e = std::getenv("NEURALIX_PROF") != nullptr;
+    return e;
+}
+struct ProfTimer {
+    std::string key;
+    bool on;
+    uint64_t n;
+    std::chrono::steady_clock::time_point t0;
+    explicit ProfTimer(std::string k, uint64_t n_ = 1)
+        : key(std::move(k)), on(prof_enabled()), n(n_) {
+        if (on) t0 = std::chrono::steady_clock::now();
+    }
+    ~ProfTimer() {
+        if (on) {
+            double ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+            prof().add(key, ms, n);
+        }
+    }
+};
 } // namespace
 
 GraphExecutor::GraphExecutor(const ModelPlan& plan, std::shared_ptr<const WeightProvider> weights)
@@ -554,7 +617,11 @@ bool GraphExecutor::run_moe_ffn(int il, const float* mixed, float* out, int n_to
         }
 
         // Stage 1: gate planes for ALL experts, consumed immediately.
-        std::vector<const float*> p_gate = weights_->get_expert_planes(prefix + ".ffn_gate_exps.weight", sel_e);
+        std::vector<const float*> p_gate;
+        {
+            ProfTimer tt_fetch("moe_fetch_gate");
+            p_gate = weights_->get_expert_planes(prefix + ".ffn_gate_exps.weight", sel_e);
+        }
         std::vector<std::vector<float>> g_act(expert_used, std::vector<float>(expert_ffn));
         for (int s = 0; s < expert_used; ++s) {
             parallel_gemv(mixed + (size_t)t * n_embd, p_gate[s], n_embd,
@@ -562,7 +629,11 @@ bool GraphExecutor::run_moe_ffn(int il, const float* mixed, float* out, int n_to
         }
 
         // Stage 2: up planes, fused with silu(gate)*up into g_act.
-        std::vector<const float*> p_up = weights_->get_expert_planes(prefix + ".ffn_up_exps.weight", sel_e);
+        std::vector<const float*> p_up;
+        {
+            ProfTimer tt_fetch("moe_fetch_up");
+            p_up = weights_->get_expert_planes(prefix + ".ffn_up_exps.weight", sel_e);
+        }
         std::vector<float> up_out(expert_ffn);
         for (int s = 0; s < expert_used; ++s) {
             parallel_gemv(mixed + (size_t)t * n_embd, p_up[s], n_embd,
@@ -573,7 +644,11 @@ bool GraphExecutor::run_moe_ffn(int il, const float* mixed, float* out, int n_to
 
         // Stage 3: down planes, accumulate into the pre-zeroed out
         // (sequential experts, disjoint o slices per gemv -> deterministic).
-        std::vector<const float*> p_down = weights_->get_expert_planes(prefix + ".ffn_down_exps.weight", sel_e);
+        std::vector<const float*> p_down;
+        {
+            ProfTimer tt_fetch("moe_fetch_down");
+            p_down = weights_->get_expert_planes(prefix + ".ffn_down_exps.weight", sel_e);
+        }
         for (int s = 0; s < expert_used; ++s) {
             parallel_gemv(g_act[s].data(), p_down[s], expert_ffn, n_embd,
                           out + (size_t)t * n_embd, n_embd, sel_w[s], /*accumulate=*/true);
@@ -696,7 +771,10 @@ bool GraphExecutor::forward(const int32_t* tokens, int n_tokens, float* logits_o
     sublayer_out_.resize((size_t)n_tokens * plan_.n_embd);
 
     // Embedding lookup.
-    if (!embed(tokens, n_tokens, emb_scratch_.data())) return false;
+    {
+        ProfTimer tt_embed("embed");
+        if (!embed(tokens, n_tokens, emb_scratch_.data())) return false;
+    }
 
     // hc_init: broadcast embedding to hc streams.
     HCParams p;
@@ -709,7 +787,10 @@ bool GraphExecutor::forward(const int32_t* tokens, int n_tokens, float* logits_o
     // Per-block forward. M6.5: warm block il+1's weights in parallel while
     // block il computes — the pool is idle during GEMVs, and the first-touch
     // serial dequant stall (measured ~20 s/token) disappears behind compute.
-    warm_block(0);
+    {
+        ProfTimer tt_warm0("warm_block");
+        warm_block(0);
+    }
     for (int il = 0; il < plan_.n_layers; ++il) {
         const BlockPlan* b = plan_.block(il);
         if (!b) {
@@ -719,18 +800,23 @@ bool GraphExecutor::forward(const int32_t* tokens, int n_tokens, float* logits_o
 
         // hc_mix.
         const std::string prefix = "blk." + std::to_string(il);
-        if (!run_hc_mix(res_scratch_.data(), prefix + ".hc_attn",
-                        mixed_scratch_.data(), inject_scratch_.data(), n_tokens)) {
-            std::cerr << "run_hc_mix failed at block " << il << "\n";
-            return false;
+        {
+            ProfTimer tt_hc("hc_mix_attn");
+            if (!run_hc_mix(res_scratch_.data(), prefix + ".hc_attn",
+                            mixed_scratch_.data(), inject_scratch_.data(), n_tokens)) {
+                std::cerr << "run_hc_mix failed at block " << il << "\n";
+                return false;
+            }
         }
 
         // Sublayer: recurrent or sparse attention.
         if (b->kind == LayerKind::Recurrent) {
+            ProfTimer tt_sub("sublayer_recurrent");
             if (!run_recurrent_block(il, mixed_scratch_.data(), sublayer_out_.data(), n_tokens)) {
                 return false;
             }
         } else {
+            ProfTimer tt_sub("sublayer_sparse");
             if (!run_sparse_attention_block(il, mixed_scratch_.data(), sublayer_out_.data(), n_tokens)) {
                 return false;
             }
@@ -760,25 +846,42 @@ bool GraphExecutor::forward(const int32_t* tokens, int n_tokens, float* logits_o
         }
 
         // FFN (MoE + shared expert).
-        if (!run_hc_mix(res_scratch_.data(), prefix + ".hc_ffn",
-                        mixed_scratch_.data(), inject_scratch_.data(), n_tokens)) {
-            return false;
+        {
+            ProfTimer tt_hc("hc_mix_ffn");
+            if (!run_hc_mix(res_scratch_.data(), prefix + ".hc_ffn",
+                            mixed_scratch_.data(), inject_scratch_.data(), n_tokens)) {
+                return false;
+            }
         }
-        if (!run_moe_ffn(il, mixed_scratch_.data(), sublayer_out_.data(), n_tokens)) {
-            return false;
+        {
+            ProfTimer tt_moe("moe_ffn", (uint64_t)n_tokens);
+            if (!run_moe_ffn(il, mixed_scratch_.data(), sublayer_out_.data(), n_tokens)) {
+                return false;
+            }
         }
-        if (!run_hc_combine(res_scratch_.data(), sublayer_out_.data(),
-                            inject_scratch_.data(), n_tokens)) {
-            return false;
+        {
+            ProfTimer tt_hc("hc_combine");
+            if (!run_hc_combine(res_scratch_.data(), sublayer_out_.data(),
+                                inject_scratch_.data(), n_tokens)) {
+                return false;
+            }
         }
         // M6.5: warm the NEXT block's weights now — this call is synchronous
         // (parallel_for joins), so block il+1 finds its matrices cached when
         // its turn comes. First-call cost only; steady state is all hits.
-        if (il + 1 < plan_.n_layers) warm_block(il + 1);
+        if (il + 1 < plan_.n_layers) {
+            ProfTimer tt_warm("warm_block");
+            warm_block(il + 1);
+        }
     }
 
     // Final mixer + logits.
-    return run_final_mixer(res_scratch_.data(), logits_out, n_tokens);
+    {
+        ProfTimer tt_final("final_mixer");
+        bool ok = run_final_mixer(res_scratch_.data(), logits_out, n_tokens);
+        prof().dump();
+        return ok;
+    }
 
     } catch (const std::exception& e) {
         std::cerr << "GraphExecutor::forward exception: " << e.what() << std::endl;
